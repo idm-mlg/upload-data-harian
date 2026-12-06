@@ -24,9 +24,10 @@ from updater import check_for_updates
 APP_VERSION = "2.5.1"
 CONFIG_LOCAL_FILE = "db_control_config.json"
 STAGING_DIR_NAME = "_staging_ftp"
-MULTI_ZIP_BATCH_SIZE = 1 
-MULTI_ZIP_MAX_ROWS = 75000
-INSERT_CHUNK_SIZE = 5000
+MULTI_ZIP_BATCH_SIZE = 12
+MULTI_ZIP_MAX_ROWS = 25000
+INSERT_CHUNK_SIZE = 2000
+PREFETCH_QUEUE_SIZE = 3
 
 DEFAULT_CONTROL_DB = {
     "host": "",
@@ -275,8 +276,9 @@ def save_control_config(cfg):
 
 def clean_cell_value(val):
     s = val.strip()
-    while len(s) >= 2 and ((s[0] == "'" and s[-1] == "'") or (s[0] == '"' and s[-1] == '"')):
-        s = s[1:-1].strip()
+    if len(s) >= 2 and (s[0] == "'" or s[0] == '"') and s[-1] == s[0]:
+        while len(s) >= 2 and ((s[0] == "'" and s[-1] == "'") or (s[0] == '"' and s[-1] == '"')):
+            s = s[1:-1].strip()
     return s
 
 
@@ -338,64 +340,103 @@ def sanitize_identifier(name, fallback="col"):
     return clean[:60]
 
 
-def parse_delimited_bytes(raw_bytes):
-    text = None
-    for enc in ("utf-8-sig", "utf-8", "cp1252", "latin1"):
+def _iter_non_empty_lines(text_stream):
+    for line in text_stream:
+        if line and line.strip():
+            yield line
+
+
+def parse_delimited_stream(open_stream_fn):
+    """Streaming parser hemat memori: membaca baris langsung tanpa menyalin seluruh file di RAM."""
+    encodings = ("utf-8-sig", "utf-8", "cp1252", "latin1")
+    for enc in encodings:
+        stream = None
+        text_stream = None
         try:
-            text = raw_bytes.decode(enc)
-            break
+            stream = open_stream_fn()
+            text_stream = io.TextIOWrapper(stream, encoding=enc, errors="strict", newline="")
+            line_iter = _iter_non_empty_lines(text_stream)
+            first_line = next(line_iter, None)
+            if first_line is None:
+                return [], []
+
+            delimiters = ("|", ";", ",", "\t")
+            best_delim = max(delimiters, key=first_line.count)
+            if first_line.count(best_delim) == 0:
+                best_delim = "|"
+
+            def _chained_lines():
+                yield first_line
+                for ln in line_iter:
+                    yield ln
+
+            reader = csv.reader(_chained_lines(), delimiter=best_delim)
+            raw_header_row = next(reader, None)
+            if not raw_header_row:
+                return [], []
+
+            seen = {}
+            headers = []
+            for idx, h in enumerate(raw_header_row):
+                col = sanitize_identifier(clean_cell_value(h), fallback=f"col_{idx+1}")
+                col_lower = col.lower()
+                if col_lower in seen:
+                    seen[col_lower] += 1
+                    col = f"{col}_{seen[col_lower]}"
+                else:
+                    seen[col_lower] = 1
+                headers.append(col)
+
+            num_cols = len(headers)
+            data_rows = []
+            for row in reader:
+                cleaned_row = [clean_cell_value(cell) for cell in row]
+                if not any(cleaned_row):
+                    continue
+                cur_len = len(cleaned_row)
+                if cur_len < num_cols:
+                    cleaned_row.extend([""] * (num_cols - cur_len))
+                elif cur_len > num_cols:
+                    cleaned_row = cleaned_row[:num_cols]
+                data_rows.append(cleaned_row)
+
+            return headers, data_rows
         except UnicodeDecodeError:
             continue
+        finally:
+            try:
+                if text_stream is not None:
+                    text_stream.detach()
+            except Exception:
+                pass
+            try:
+                if stream is not None:
+                    stream.close()
+            except Exception:
+                pass
 
-    if text is None:
-        raise ValueError("Gagal decode encoding teks file.")
+    raise ValueError("Gagal decode encoding teks file.")
 
-    lines = [line for line in text.splitlines() if line.strip()]
-    if not lines:
-        return [], []
 
-    first_line = lines[0]
-    delimiters = ["|", ";", ",", "\t"]
-    best_delim = max(delimiters, key=lambda d: first_line.count(d))
-    if first_line.count(best_delim) == 0:
-        best_delim = "|"
-
-    reader = csv.reader(io.StringIO("\n".join(lines)), delimiter=best_delim)
-    all_rows = list(reader)
-    if not all_rows:
-        return [], []
-
-    raw_headers = [clean_cell_value(h) for h in all_rows[0]]
-    seen = {}
-    headers = []
-    for idx, h in enumerate(raw_headers):
-        col = sanitize_identifier(h, fallback=f"col_{idx+1}")
-        col_lower = col.lower()
-        if col_lower in seen:
-            seen[col_lower] += 1
-            col = f"{col}_{seen[col_lower]}"
-        else:
-            seen[col_lower] = 1
-        headers.append(col)
-
-    data_rows = []
-    num_cols = len(headers)
-    for row in all_rows[1:]:
-        cleaned_row = [clean_cell_value(cell) for cell in row]
-        if not any(cleaned_row):
-            continue
-        if len(cleaned_row) < num_cols:
-            cleaned_row = cleaned_row + [""] * (num_cols - len(cleaned_row))
-        elif len(cleaned_row) > num_cols:
-            cleaned_row = cleaned_row[:num_cols]
-        data_rows.append(cleaned_row)
-
-    return headers, data_rows
+def parse_delimited_bytes(raw_bytes):
+    return parse_delimited_stream(lambda: io.BytesIO(raw_bytes))
 
 
 # =============================================================================
 # DETEKSI TIPE DATA & PANJANG KARAKTER PRESISI UNTUK MYSQL
 # =============================================================================
+_DAYS_IN_MONTH = (0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+
+
+def _is_valid_ymd(y, mo, d):
+    if not (1 <= mo <= 12 and 1 <= y <= 9999 and d >= 1):
+        return False
+    max_d = _DAYS_IN_MONTH[mo]
+    if mo == 2 and (y % 4 == 0 and (y % 100 != 0 or y % 400 == 0)):
+        max_d = 29
+    return d <= max_d
+
+
 def _extract_type_len(sql_type_str):
     m = re.search(r"\((\d+)(?:\s*,\s*(\d+))?\)", sql_type_str)
     if not m:
@@ -405,65 +446,100 @@ def _extract_type_len(sql_type_str):
     return (p1, p2)
 
 
-def _try_parse_date(val):
+def _parse_date_fast(val):
     if _is_empty_or_zero_date(val):
-        raise ValueError("Empty or zero date")
+        return None
     v = val.strip()
     m = RE_DATE_YMD.match(v)
     if m:
         y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
-        datetime(y, mo, d)
-        return f"{y:04d}-{mo:02d}-{d:02d}"
+        return f"{y:04d}-{mo:02d}-{d:02d}" if _is_valid_ymd(y, mo, d) else None
     m = RE_DATE_DMY.match(v)
     if m:
         d, mo, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
-        datetime(y, mo, d)
-        return f"{y:04d}-{mo:02d}-{d:02d}"
+        return f"{y:04d}-{mo:02d}-{d:02d}" if _is_valid_ymd(y, mo, d) else None
     m = RE_DATE_DMY_MON.match(v)
     if m:
         d, mon_s, y = int(m.group(1)), m.group(2).lower(), int(m.group(3))
         mo = MONTH_ABBR_MAP.get(mon_s, 0)
-        datetime(y, mo, d)
-        return f"{y:04d}-{mo:02d}-{d:02d}"
-    raise ValueError("Not a date")
+        return f"{y:04d}-{mo:02d}-{d:02d}" if _is_valid_ymd(y, mo, d) else None
+    return None
 
 
-def _try_parse_datetime(val):
+def _parse_datetime_fast(val):
     if _is_empty_or_zero_date(val):
-        raise ValueError("Empty or zero datetime")
+        return None
     v = val.strip()
     m = RE_DATETIME_YMD.match(v)
     if m:
         y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
         hh, mm, ss = int(m.group(4)), int(m.group(5)), int(m.group(6) or 0)
-        datetime(y, mo, d, hh, mm, ss)
-        return f"{y:04d}-{mo:02d}-{d:02d} {hh:02d}:{mm:02d}:{ss:02d}"
+        if _is_valid_ymd(y, mo, d) and 0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59:
+            return f"{y:04d}-{mo:02d}-{d:02d} {hh:02d}:{mm:02d}:{ss:02d}"
+        return None
     m = RE_DATETIME_DMY.match(v)
     if m:
         d, mo, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
         hh, mm, ss = int(m.group(4)), int(m.group(5)), int(m.group(6) or 0)
-        datetime(y, mo, d, hh, mm, ss)
-        return f"{y:04d}-{mo:02d}-{d:02d} {hh:02d}:{mm:02d}:{ss:02d}"
+        if _is_valid_ymd(y, mo, d) and 0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59:
+            return f"{y:04d}-{mo:02d}-{d:02d} {hh:02d}:{mm:02d}:{ss:02d}"
+        return None
     m = RE_DATETIME_DMY_MON.match(v)
     if m:
         d, mon_s, y = int(m.group(1)), m.group(2).lower(), int(m.group(3))
         mo = MONTH_ABBR_MAP.get(mon_s, 0)
         hh, mm, ss = int(m.group(4)), int(m.group(5)), int(m.group(6) or 0)
-        datetime(y, mo, d, hh, mm, ss)
-        return f"{y:04d}-{mo:02d}-{d:02d} {hh:02d}:{mm:02d}:{ss:02d}"
-    raise ValueError("Not a datetime")
+        if _is_valid_ymd(y, mo, d) and 0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59:
+            return f"{y:04d}-{mo:02d}-{d:02d} {hh:02d}:{mm:02d}:{ss:02d}"
+        return None
+    return None
 
 
-def _try_parse_time(val):
+def _parse_time_fast(val):
     m = RE_TIME.match(val)
     if not m:
-        raise ValueError("Not a time")
+        return None
     hh, mm, ss = int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)
     return f"{hh:02d}:{mm:02d}:{ss:02d}"
 
 
+def _try_parse_date(val):
+    res = _parse_date_fast(val)
+    if res is None:
+        raise ValueError("Not a date")
+    return res
+
+
+def _try_parse_datetime(val):
+    res = _parse_datetime_fast(val)
+    if res is None:
+        raise ValueError("Not a datetime")
+    return res
+
+
+def _try_parse_time(val):
+    res = _parse_time_fast(val)
+    if res is None:
+        raise ValueError("Not a time")
+    return res
+
+
+def _varchar_bucket(max_len):
+    if max_len <= 4:
+        return "VARCHAR(4)"
+    if max_len <= 12:
+        return "VARCHAR(12)"
+    if max_len <= 30:
+        return "VARCHAR(50)"
+    if max_len <= 100:
+        return "VARCHAR(150)"
+    if max_len <= 255:
+        return "VARCHAR(255)"
+    return "TEXT"
+
+
 def infer_column_sql_types(cols, rows):
-    """Menentukan tipe kolom presisi & otomatis membedakan DATE vs DATETIME."""
+    """Menentukan tipe kolom presisi (single-pass tanpa exception loop) & bedakan DATE vs DATETIME."""
     inferred = {}
     num_cols = len(cols)
 
@@ -471,137 +547,131 @@ def infer_column_sql_types(cols, rows):
         col_name = cols[c_idx]
         fixed_t = FIXED_COLUMN_TYPES.get(col_name.lower())
 
-        non_empty = [
-            r[c_idx].strip()
-            for r in rows
-            if c_idx < len(r) and not _is_empty_or_zero_date(r[c_idx])
-        ]
-
-        # Kolom baku bertipe DATE (mis. TANGGAL, TGL, SOTGL): cek apakah isinya mengandung jam
-        if fixed_t == "DATE":
-            if non_empty:
-                has_time_part = False
-                all_valid_dt = True
-                for v in non_empty:
-                    try:
-                        _try_parse_date(v)
-                    except ValueError:
-                        try:
-                            _try_parse_datetime(v)
-                            if has_non_zero_time(v):
-                                has_time_part = True
-                        except ValueError:
-                            all_valid_dt = False
-                            break
-                if all_valid_dt and has_time_part:
-                    inferred[col_name] = ("DATETIME", False)
-                    continue
-            inferred[col_name] = ("DATE", len(non_empty) == 0)
-            continue
-
-        if fixed_t:
+        # Kolom baku non-DATE langsung pakai tipe tetap tanpa memindai baris
+        if fixed_t and fixed_t != "DATE":
             inferred[col_name] = (fixed_t, False)
             continue
 
-        if not non_empty:
-            inferred[col_name] = ("DATE" if is_date_column_name(col_name) else "VARCHAR(30)", True)
-            continue
-
-        is_date = True
-        for v in non_empty:
-            try:
-                _try_parse_date(v)
-            except ValueError:
-                is_date = False
-                break
-        if is_date:
-            inferred[col_name] = ("DATE", False)
-            continue
-
-        is_dt = True
-        has_any_time = False
-        for v in non_empty:
-            try:
-                _try_parse_datetime(v)
-                if has_non_zero_time(v):
-                    has_any_time = True
-            except ValueError:
-                try:
-                    _try_parse_date(v)
-                except ValueError:
-                    is_dt = False
+        # Kolom baku bertipe DATE: cek apakah ada nilai mengandung jam != 00:00:00
+        if fixed_t == "DATE":
+            has_any = False
+            has_time_part = False
+            all_valid_dt = True
+            for r in rows:
+                if c_idx >= len(r):
+                    continue
+                v = (r[c_idx] or "").strip()
+                if _is_empty_or_zero_date(v):
+                    continue
+                has_any = True
+                if _parse_date_fast(v) is not None:
+                    continue
+                if _parse_datetime_fast(v) is not None:
+                    if has_non_zero_time(v):
+                        has_time_part = True
+                        break
+                else:
+                    all_valid_dt = False
                     break
-        if is_dt:
-            inferred[col_name] = ("DATETIME" if has_any_time else "DATE", False)
+            if has_any and all_valid_dt and has_time_part:
+                inferred[col_name] = ("DATETIME", False)
+            else:
+                inferred[col_name] = ("DATE", not has_any)
             continue
 
-        is_time = True
-        for v in non_empty:
-            if not RE_TIME.match(v):
-                is_time = False
-                break
-        if is_time:
-            inferred[col_name] = ("TIME", False)
-            continue
-
-        is_int = True
+        has_any = False
+        can_date = True
+        can_dt = True
+        has_any_time = False
+        can_time = True
+        can_int = True
+        has_int_init = False
         min_int = 0
         max_int = 0
-        for i, v in enumerate(non_empty):
-            if not RE_INT.match(v):
-                is_int = False
-                break
-            digits_only = v.lstrip("+-")
-            if len(digits_only) > 1 and digits_only.startswith("0"):
-                is_int = False
-                break
-            iv = int(v)
-            if i == 0 or iv < min_int:
-                min_int = iv
-            if i == 0 or iv > max_int:
-                max_int = iv
+        can_dec = True
+        max_int_digits = 1
+        max_scale = 0
+        max_len = 0
 
-        if is_int:
+        for r in rows:
+            if c_idx >= len(r):
+                continue
+            v = (r[c_idx] or "").strip()
+            if _is_empty_or_zero_date(v):
+                continue
+
+            if not has_any:
+                has_any = True
+            vlen = len(v)
+            if vlen > max_len:
+                max_len = vlen
+
+            if can_date and _parse_date_fast(v) is None:
+                can_date = False
+
+            if can_dt:
+                if _parse_datetime_fast(v) is not None:
+                    if not has_any_time and has_non_zero_time(v):
+                        has_any_time = True
+                elif _parse_date_fast(v) is None:
+                    can_dt = False
+
+            if can_time and not RE_TIME.match(v):
+                can_time = False
+
+            if can_int:
+                if not RE_INT.match(v):
+                    can_int = False
+                else:
+                    digits_only = v.lstrip("+-")
+                    if len(digits_only) > 1 and digits_only.startswith("0"):
+                        can_int = False
+                    else:
+                        iv = int(v)
+                        if not has_int_init:
+                            min_int = iv
+                            max_int = iv
+                            has_int_init = True
+                        else:
+                            if iv < min_int:
+                                min_int = iv
+                            if iv > max_int:
+                                max_int = iv
+
+            if can_dec:
+                if not RE_DEC.match(v):
+                    can_dec = False
+                else:
+                    clean_v = v[1:] if v[0] in "+-" else v
+                    if "." in clean_v:
+                        ip, fp = clean_v.split(".", 1)
+                        if len(ip) > max_int_digits:
+                            max_int_digits = len(ip)
+                        if len(fp) > max_scale:
+                            max_scale = len(fp)
+                    else:
+                        if len(clean_v) > max_int_digits:
+                            max_int_digits = len(clean_v)
+
+        if not has_any:
+            inferred[col_name] = ("DATE" if is_date_column_name(col_name) else "VARCHAR(30)", True)
+        elif can_date:
+            inferred[col_name] = ("DATE", False)
+        elif can_dt:
+            inferred[col_name] = ("DATETIME" if has_any_time else "DATE", False)
+        elif can_time:
+            inferred[col_name] = ("TIME", False)
+        elif can_int:
             if min_int >= 0:
                 inferred[col_name] = ("INT UNSIGNED" if max_int <= 2147483647 else "BIGINT UNSIGNED", False)
             else:
                 inferred[col_name] = ("INT" if (-2147483648 <= min_int and max_int <= 2147483647) else "BIGINT", False)
-            continue
-
-        is_dec = True
-        max_int_digits = 1
-        max_scale = 0
-        for v in non_empty:
-            if not RE_DEC.match(v):
-                is_dec = False
-                break
-            clean_v = v[1:] if v[0] in "+-" else v
-            if "." in clean_v:
-                ip, fp = clean_v.split(".", 1)
-                max_int_digits = max(max_int_digits, len(ip))
-                max_scale = max(max_scale, len(fp))
-            else:
-                max_int_digits = max(max_int_digits, len(clean_v))
-
-        if is_dec:
+        elif can_dec:
             scale = max(max_scale, 2)
             prec = min(max(max_int_digits + scale + 2, 14), 38)
             inferred[col_name] = (f"DECIMAL({prec},{scale})", False)
-            continue
-
-        max_len = max(len(v) for v in non_empty)
-        if max_len <= 4:
-            inferred[col_name] = ("VARCHAR(4)", False)
-        elif max_len <= 12:
-            inferred[col_name] = ("VARCHAR(12)", False)
-        elif max_len <= 30:
-            inferred[col_name] = ("VARCHAR(50)", False)
-        elif max_len <= 100:
-            inferred[col_name] = ("VARCHAR(150)", False)
-        elif max_len <= 255:
-            inferred[col_name] = ("VARCHAR(255)", False)
         else:
-            inferred[col_name] = ("TEXT", False)
+            inferred[col_name] = (_varchar_bucket(max_len), False)
 
     return inferred
 
@@ -629,6 +699,9 @@ def resolve_wider_sql_type(existing_type, new_type, is_new_empty=False):
         ex_len = _extract_type_len(ex)[0]
         nw_len = _extract_type_len(nw)[0]
         return f"VARCHAR({max(ex_len, nw_len)})" if nw_len > ex_len else None
+
+    if ex == "DATE" and nw == "DATETIME":
+        return "DATETIME"
 
     if ex in ("DATE", "DATETIME", "TIME") and nw in ("DATE", "DATETIME", "TIME"):
         return None
@@ -677,61 +750,169 @@ def resolve_wider_sql_type(existing_type, new_type, is_new_empty=False):
 
     return None
 
-def build_fast_row_normalizer(insert_cols, col_types):
-    """Membuat konverter baris terkompilasi agar tidak mengecek tipe kolom per sel."""
+
+def normalize_rows_accurate(rows, insert_cols, col_types):
+    """
+    Konversi baris cepat sekaligus mendeteksi potensi pemotongan string / ketidakcocokan tipe
+    agar data tetap 100% akurat (tidak diam-diam terpotong atau berubah NULL).
+    Mengembalikan (norm_rows, widen_needs, bad_cell_stats).
+    """
     converters = []
     for col in insert_cols:
         ctype = col_types.get(col, "VARCHAR(50)").upper()
         if ctype.startswith(("TINYINT", "SMALLINT", "MEDIUMINT", "INT", "INTEGER", "BIGINT")):
-            converters.append(("int", 0))
-        elif ctype.startswith(("DECIMAL", "DOUBLE", "FLOAT")):
-            converters.append(("dec", 0))
+            is_uns = "UNSIGNED" in ctype
+            if ctype.startswith("BIGINT"):
+                lo, hi = (0, 18446744073709551615) if is_uns else (-9223372036854775808, 9223372036854775807)
+                is_big = True
+            else:
+                lo, hi = (0, 4294967295) if is_uns else (-2147483648, 2147483647)
+                is_big = False
+            converters.append((col, "int", (lo, hi, is_big, is_uns)))
+        elif ctype.startswith("DECIMAL"):
+            prec, scale = _extract_type_len(ctype)
+            converters.append((col, "dec", (prec or 18, scale)))
+        elif ctype.startswith(("DOUBLE", "FLOAT")):
+            converters.append((col, "float", 0))
         elif ctype.startswith("TIME"):
-            converters.append(("time", 0))
+            converters.append((col, "time", 0))
         elif ctype == "DATE":
-            converters.append(("date", 0))
+            converters.append((col, "date", 0))
         elif ctype.startswith("DATETIME"):
-            converters.append(("dt", 0))
+            converters.append((col, "dt", 0))
         elif ctype.startswith(("VARCHAR", "CHAR")):
             m = re.search(r"\((\d+)\)", ctype)
             max_len = int(m.group(1)) if m else 255
-            converters.append(("str", max_len))
+            converters.append((col, "str", max_len))
         else:
-            converters.append(("text", 0))
+            converters.append((col, "text", 0))
 
-    def _convert_row(row):
+    norm_rows = []
+    widen_needs = {}      # {col_name: candidate_wider_sql_type}
+    bad_cell_stats = {}   # {col_name: [count, sample_raw, kind]}
+
+    def _suggest_widen(col_name, cand_type):
+        prev = widen_needs.get(col_name)
+        if not prev:
+            widen_needs[col_name] = cand_type
+        else:
+            merged = resolve_wider_sql_type(prev, cand_type)
+            if merged:
+                widen_needs[col_name] = merged
+
+    def _record_bad(col_name, raw_val, kind_lbl):
+        st = bad_cell_stats.get(col_name)
+        if st is None:
+            bad_cell_stats[col_name] = [1, raw_val[:60], kind_lbl]
+        else:
+            st[0] += 1
+
+    for row in rows:
         out = []
-        for idx, (kind, param) in enumerate(converters):
-            raw = row[idx].strip() if idx < len(row) else ""
+        row_len = len(row)
+        for idx, (col, kind, param) in enumerate(converters):
+            raw = row[idx].strip() if idx < row_len else ""
             if raw == "" or raw.upper() == "NULL":
                 out.append(None)
                 continue
-            try:
-                if kind == "int":
-                    out.append(int(raw))
-                elif kind == "dec":
-                    out.append(str(Decimal(raw)))
-                elif kind == "time":
-                    out.append(_try_parse_time(raw))
-                elif kind == "date":
-                    try:
-                        out.append(_try_parse_date(raw))
-                    except ValueError:
-                        out.append(_try_parse_datetime(raw)[:10])
-                elif kind == "dt":
-                    try:
-                        out.append(_try_parse_datetime(raw))
-                    except ValueError:
-                        out.append(f"{_try_parse_date(raw)} 00:00:00")
-                elif kind == "str":
-                    out.append(raw[:param] if len(raw) > param else raw)
-                else:
-                    out.append(raw)
-            except (ValueError, InvalidOperation):
-                out.append(raw[:param] if kind == "str" else (raw if kind == "text" else None))
-        return out
 
-    return _convert_row
+            if kind == "str":
+                if len(raw) > param:
+                    _suggest_widen(col, _varchar_bucket(len(raw)))
+                out.append(raw)
+            elif kind == "text":
+                out.append(raw)
+            elif kind == "int":
+                if RE_INT.match(raw):
+                    digits_only = raw.lstrip("+-")
+                    if len(digits_only) > 1 and digits_only.startswith("0") and col.lower() not in FIXED_COLUMN_TYPES:
+                        _suggest_widen(col, _varchar_bucket(max(len(raw), 30)))
+                        out.append(raw)
+                    else:
+                        iv = int(raw)
+                        lo, hi, is_big, _ = param
+                        if lo <= iv <= hi:
+                            out.append(iv)
+                        else:
+                            if not is_big and (-9223372036854775808 <= iv <= 9223372036854775807):
+                                _suggest_widen(col, "BIGINT")
+                            else:
+                                _suggest_widen(col, _varchar_bucket(max(len(raw), 30)))
+                            out.append(iv)
+                elif RE_DEC.match(raw):
+                    clean_v = raw[1:] if raw[0] in "+-" else raw
+                    ip, fp = clean_v.split(".", 1) if "." in clean_v else (clean_v, "")
+                    sc = max(len(fp), 2)
+                    pr = min(max(len(ip) + sc + 2, 16), 38)
+                    _suggest_widen(col, f"DECIMAL({pr},{sc})")
+                    out.append(raw)
+                else:
+                    _suggest_widen(col, _varchar_bucket(max(len(raw), 30)))
+                    out.append(raw)
+            elif kind == "dec":
+                if RE_DEC.match(raw):
+                    clean_v = raw[1:] if raw[0] in "+-" else raw
+                    ip, fp = clean_v.split(".", 1) if "." in clean_v else (clean_v, "")
+                    ex_p, ex_s = param
+                    need_s = len(fp)
+                    need_i = len(ip)
+                    if need_s > ex_s or (need_i + max(need_s, ex_s)) > ex_p:
+                        new_s = max(ex_s, need_s)
+                        new_p = min(max(ex_p, need_i + new_s + 2), 38)
+                        _suggest_widen(col, f"DECIMAL({new_p},{new_s})")
+                    out.append(raw)
+                else:
+                    _suggest_widen(col, _varchar_bucket(max(len(raw), 30)))
+                    out.append(raw)
+            elif kind == "float":
+                if RE_DEC.match(raw):
+                    out.append(raw)
+                else:
+                    _suggest_widen(col, _varchar_bucket(max(len(raw), 30)))
+                    out.append(raw)
+            elif kind == "time":
+                parsed_t = _parse_time_fast(raw)
+                if parsed_t is not None:
+                    out.append(parsed_t)
+                else:
+                    _record_bad(col, raw, "TIME")
+                    out.append(None)
+            elif kind == "date":
+                parsed_d = _parse_date_fast(raw)
+                if parsed_d is not None:
+                    out.append(parsed_d)
+                else:
+                    parsed_dt = _parse_datetime_fast(raw)
+                    if parsed_dt is not None:
+                        if has_non_zero_time(raw):
+                            _suggest_widen(col, "DATETIME")
+                        out.append(parsed_dt[:10])
+                    else:
+                        _record_bad(col, raw, "DATE")
+                        out.append(None)
+            elif kind == "dt":
+                parsed_dt = _parse_datetime_fast(raw)
+                if parsed_dt is not None:
+                    out.append(parsed_dt)
+                else:
+                    parsed_d = _parse_date_fast(raw)
+                    if parsed_d is not None:
+                        out.append(f"{parsed_d} 00:00:00")
+                    else:
+                        _record_bad(col, raw, "DATETIME")
+                        out.append(None)
+
+        norm_rows.append(out)
+
+    return norm_rows, widen_needs, bad_cell_stats
+
+
+def build_fast_row_normalizer(insert_cols, col_types):
+    """Kompatibilitas pemanggil tunggal: mengembalikan fungsi konverter baris."""
+    def _convert_all(rows):
+        norm_rows, _, _ = normalize_rows_accurate(rows, insert_cols, col_types)
+        return norm_rows
+    return _convert_all
 
 
 def infer_locked_column_defs(cols, rows):
@@ -741,13 +922,20 @@ def infer_locked_column_defs(cols, rows):
     for c in cols:
         fixed_t = FIXED_COLUMN_TYPES.get(c.lower())
         sql_t, _ = raw_inferred.get(c, ("VARCHAR(50)", True))
-        # <-- TAMBAHKAN KONDISI INI:
         if fixed_t == "DATE" and sql_t == "DATETIME":
             locked_defs.append([c, "DATETIME"])
             continue
         if fixed_t:
             locked_defs.append([c, fixed_t])
             continue
+        if sql_t in ("VARCHAR(4)", "VARCHAR(12)"):
+            sql_t = "VARCHAR(15)"
+        elif sql_t == "INT UNSIGNED":
+            sql_t = "INT"
+        elif sql_t == "BIGINT UNSIGNED":
+            sql_t = "BIGINT"
+        locked_defs.append([c, sql_t])
+    return locked_defs
 
 # =============================================================================
 # SNAPSHOT HELPER (LOKAL & FTP)
@@ -1125,6 +1313,9 @@ class StoreUploaderApp(tk.Tk):
 
         self.last_known_today = date.today()
         self._last_ui_refresh_ts = 0.0
+        self._target_max_packet = 4 * 1024 * 1024
+        self._monitor_refresh_lock = threading.Lock()
+        self._monitor_refresh_running = False
         self._source_snapshots = {}          # {src_id: {filename: (size, mtime)}}
         self._pending_changed_files = set()  # File spesifik yang baru terdeteksi berubah/masuk
         self._retrigger_after_current = False
@@ -1841,8 +2032,8 @@ class StoreUploaderApp(tk.Tk):
             charset="utf8mb4",
             autocommit=False,
             connect_timeout=20,
-            read_timeout=120,
-            write_timeout=120,
+            read_timeout=180,
+            write_timeout=180,
             cursorclass=pymysql.cursors.DictCursor
         )
         if target_db:
@@ -1858,6 +2049,10 @@ class StoreUploaderApp(tk.Tk):
         try:
             with conn.cursor() as cur:
                 cur.execute("SET SESSION unique_checks=0, SESSION foreign_key_checks=0")
+                cur.execute("SELECT @@max_allowed_packet AS pkt")
+                row = cur.fetchone()
+                if row and row.get("pkt"):
+                    self._target_max_packet = max(1024 * 1024, int(row["pkt"]))
         except Exception:
             pass
 
@@ -2479,6 +2674,10 @@ class StoreUploaderApp(tk.Tk):
     # MONITOR PER TABLE SQL
     # =========================================================================
     def refresh_per_table_monitor_async(self):
+        with self._monitor_refresh_lock:
+            if self._monitor_refresh_running:
+                return
+            self._monitor_refresh_running = True
         tgl_dari_str = self.ent_tgl_dari.get().strip()
         tgl_sampai_str = self.ent_tgl_sampai.get().strip()
         threading.Thread(
@@ -2732,6 +2931,9 @@ class StoreUploaderApp(tk.Tk):
             self.after(0, _update_tree)
         except Exception as e:
             self.log_console(f"[WARN] Gagal refresh monitor per tabel: {e}")
+        finally:
+            with self._monitor_refresh_lock:
+                self._monitor_refresh_running = False
 
     def optimize_active_tables_async(self):
         tgl_dari_str = self.ent_tgl_dari.get().strip()
@@ -2812,7 +3014,7 @@ class StoreUploaderApp(tk.Tk):
                         (c for cand in DATE_COL_CANDIDATES for c in all_cols if c.upper() == cand),
                         None
                     )
-                    self._ensure_join_indexes(cur, tbl_name, all_cols, active_col_types, store_col, date_col)
+                    self._ensure_join_indexes(cur, tbl_name, all_cols, active_col_types, store_col, date_col, minimal=False)
                     optimized_cnt += 1
 
             t_conn.commit()
@@ -3851,7 +4053,7 @@ class StoreUploaderApp(tk.Tk):
             self.log_console(f"[WARN] Gagal menyimpan log error ke DB Kontrol: {log_err}")
         return ctrl_conn
 
-    def _ensure_join_indexes(self, cur, safe_table, all_cols, active_col_types, store_col_name, date_col_name):
+    def _ensure_join_indexes(self, cur, safe_table, all_cols, active_col_types, store_col_name, date_col_name, minimal=True):
         cur.execute(f"SHOW INDEX FROM `{safe_table}`")
         existing_indexes = {r["Key_name"].lower() for r in cur.fetchall()}
 
@@ -3881,7 +4083,7 @@ class StoreUploaderApp(tk.Tk):
         created_list = []
         has_composite_store_idx = False
 
-        # 1. Index komposit (Toko, Tanggal) & index tunggal Tanggal untuk filter/JOIN cepat
+        # 1. Index komposit (Toko, Tanggal) untuk DELETE presisi & filter cepat
         if store_col_name and date_col_name:
             if _create_idx_if_missing(
                 f"idx_{store_col_name}_{date_col_name}",
@@ -3889,37 +4091,45 @@ class StoreUploaderApp(tk.Tk):
             ):
                 created_list.append(f"idx_{store_col_name}_{date_col_name}")
             has_composite_store_idx = True
+        elif store_col_name:
+            if _create_idx_if_missing(f"idx_{store_col_name}", _col_index_expr(store_col_name, 10)):
+                created_list.append(f"idx_{store_col_name}")
 
-        if date_col_name:
+        # Pada tabel harian (akhiran 6 digit YYMMDD/DDMMYY), tidak perlu index tanggal tunggal
+        is_daily_tbl = bool(re.search(r"(?:^|_)\d{6}$|\d{6}$", safe_table))
+        if date_col_name and (not minimal or not is_daily_tbl or not store_col_name):
             if _create_idx_if_missing(f"idx_{date_col_name}", _col_index_expr(date_col_name, 20)):
                 created_list.append(f"idx_{date_col_name}")
 
-        # 2. Index untuk semua kolom toko lain di tabel (misal tabel mutasi punya SHOP & TOKO sekaligus)
-        for col in all_cols:
-            if col.upper() in STORE_COL_SET_UPPER:
-                if store_col_name and col.lower() == store_col_name.lower() and has_composite_store_idx:
-                    continue
-                if _create_idx_if_missing(f"idx_{col}", _col_index_expr(col, 10)):
-                    created_list.append(f"idx_{col}")
-
-        # 3. Index untuk prdcd, plu, docno, dan komposit (Toko, prdcd/plu)
+        # 2. Index join utama: saat upload cukup 1 key utama agar hemat RAM & insert cepat di server 4GB
         primary_keys, secondary_keys = self._classify_join_keys(all_cols)
-        for pk in primary_keys[:3]:
-            if _create_idx_if_missing(f"idx_{pk}", _col_index_expr(pk, 40)):
-                created_list.append(f"idx_{pk}")
-            if store_col_name and pk.lower() != store_col_name.lower():
-                if _create_idx_if_missing(
-                    f"idx_{store_col_name}_{pk}",
-                    f"{_col_index_expr(store_col_name, 10)}, {_col_index_expr(pk, 40)}"
-                ):
-                    created_list.append(f"idx_{store_col_name}_{pk}")
+        if minimal:
+            for pk in primary_keys[:1]:
+                if _create_idx_if_missing(f"idx_{pk}", _col_index_expr(pk, 40)):
+                    created_list.append(f"idx_{pk}")
+        else:
+            for col in all_cols:
+                if col.upper() in STORE_COL_SET_UPPER:
+                    if store_col_name and col.lower() == store_col_name.lower() and has_composite_store_idx:
+                        continue
+                    if _create_idx_if_missing(f"idx_{col}", _col_index_expr(col, 10)):
+                        created_list.append(f"idx_{col}")
 
-        # 4. Index kolom relasi tambahan (cat_cod, supplier, nik, dll.)
-        low_card_skip = {"shift", "pos", "station", "div", "dep", "kat", "jam", "waktu", "gudang"}
-        useful_sk = [sk for sk in secondary_keys if sk.lower() not in low_card_skip and sk.upper() not in STORE_COL_SET_UPPER][:2]
-        for sk in useful_sk:
-            if _create_idx_if_missing(f"idx_{sk}", _col_index_expr(sk, 40)):
-                created_list.append(f"idx_{sk}")
+            for pk in primary_keys[:3]:
+                if _create_idx_if_missing(f"idx_{pk}", _col_index_expr(pk, 40)):
+                    created_list.append(f"idx_{pk}")
+                if store_col_name and pk.lower() != store_col_name.lower():
+                    if _create_idx_if_missing(
+                        f"idx_{store_col_name}_{pk}",
+                        f"{_col_index_expr(store_col_name, 10)}, {_col_index_expr(pk, 40)}"
+                    ):
+                        created_list.append(f"idx_{store_col_name}_{pk}")
+
+            low_card_skip = {"shift", "pos", "station", "div", "dep", "kat", "jam", "waktu", "gudang"}
+            useful_sk = [sk for sk in secondary_keys if sk.lower() not in low_card_skip and sk.upper() not in STORE_COL_SET_UPPER][:2]
+            for sk in useful_sk:
+                if _create_idx_if_missing(f"idx_{sk}", _col_index_expr(sk, 40)):
+                    created_list.append(f"idx_{sk}")
 
         if created_list:
             self.log_console(f"[INDEX] `{safe_table}`: + {', '.join(created_list)}")
@@ -3980,6 +4190,9 @@ class StoreUploaderApp(tk.Tk):
         if d_min and d_max and d_max < d_min:
             d_min, d_max = d_max, d_min
 
+        d_min_str = d_min.strftime("%Y-%m-%d") if d_min else None
+        d_max_str = d_max.strftime("%Y-%m-%d") if d_max else None
+
         tbl_low = (table_name or "").strip().lower()
         is_monthly_tbl = (
             ("thnbln" in tbl_low and "thnblntgl" not in tbl_low)
@@ -3996,44 +4209,35 @@ class StoreUploaderApp(tk.Tk):
                 skipped_count += 1
                 continue
 
-            parsed_str = None
-            try:
-                parsed_str = _try_parse_date(raw_val)
-            except ValueError:
-                try:
-                    dt_full = _try_parse_datetime(raw_val)
-                    parsed_str = dt_full[:10]
-                except ValueError:
-                    parsed_str = None
+            parsed_str = _parse_date_fast(raw_val)
+            if parsed_str is None:
+                dt_full = _parse_datetime_fast(raw_val)
+                parsed_str = dt_full[:10] if dt_full is not None else None
 
             if not parsed_str:
                 skipped_count += 1
                 continue
 
-            try:
-                row_dt = datetime.strptime(parsed_str, "%Y-%m-%d").date()
-            except Exception:
-                skipped_count += 1
-                continue
+            if is_monthly_tbl and target_yymm:
+                row_yymm = f"{parsed_str[2:4]}{parsed_str[5:7]}"
+                if row_yymm != target_yymm:
+                    skipped_count += 1
+                    continue
 
-            if is_monthly_tbl and target_yymm and row_dt.strftime("%y%m") != target_yymm:
+            if d_min_str and parsed_str < d_min_str:
                 skipped_count += 1
                 continue
-
-            if d_min and row_dt < d_min:
-                skipped_count += 1
-                continue
-            if d_max and row_dt > d_max:
+            if d_max_str and parsed_str > d_max_str:
                 skipped_count += 1
                 continue
 
             kept_rows.append(row)
 
         return kept_rows, skipped_count
-    
+
     def _prepare_columns_for_store(self, raw_file_cols, raw_data_rows, kode_toko, tgl_str="", table_pattern="", resolved_table_name=""):
         cols = list(raw_file_cols)
-        rows = [list(r) for r in raw_data_rows]
+        rows = raw_data_rows
 
         pat_lower = (table_pattern or "").strip().lower()
         tbl_lower = (resolved_table_name or "").strip().lower()
@@ -4082,15 +4286,7 @@ class StoreUploaderApp(tk.Tk):
         def _is_valid_date_cell(val):
             if _is_empty_or_zero_date(val):
                 return False
-            try:
-                _try_parse_date(val)
-                return True
-            except ValueError:
-                try:
-                    _try_parse_datetime(val)
-                    return True
-                except ValueError:
-                    return False
+            return (_parse_date_fast(val) is not None) or (_parse_datetime_fast(val) is not None)
 
         if not date_col_indices:
             if tgl_str:
@@ -4319,7 +4515,7 @@ class StoreUploaderApp(tk.Tk):
                     self.progress.configure(maximum=1, value=0)
                 ))
 
-            # Cek riwayat log_upload agar file yang identik tidak diunduh ulang
+            # Cek riwayat log_upload agar file yang identik tidak diunduh ulang (batasi rentang tanggal kandidat)
             ctrl_conn = self._ensure_conn_alive(ctrl_conn, self.get_control_conn)
             bulk_logs_by_zip = {}
             with ctrl_conn.cursor() as cur:
@@ -4329,10 +4525,18 @@ class StoreUploaderApp(tk.Tk):
                            FROM log_upload WHERE tgl_data BETWEEN %s AND %s""",
                         (tgl_dari.strftime("%Y-%m-%d"), tgl_sampai.strftime("%Y-%m-%d"))
                     )
+                elif candidates:
+                    min_cand_d = min(c[3]["tgl_obj"] for c in candidates).strftime("%Y-%m-%d")
+                    max_cand_d = max(c[3]["tgl_obj"] for c in candidates).strftime("%Y-%m-%d")
+                    cur.execute(
+                        """SELECT nama_file_zip, nama_file_dalam, archive_size, file_size, inner_crc, file_mtime, status
+                           FROM log_upload WHERE tgl_data BETWEEN %s AND %s""",
+                        (min_cand_d, max_cand_d)
+                    )
                 else:
                     cur.execute(
                         """SELECT nama_file_zip, nama_file_dalam, archive_size, file_size, inner_crc, file_mtime, status
-                           FROM log_upload"""
+                           FROM log_upload WHERE 1=0"""
                     )
                 for lr in cur.fetchall():
                     bulk_logs_by_zip.setdefault(lr["nama_file_zip"], {})[lr["nama_file_dalam"]] = lr
@@ -4363,108 +4567,110 @@ class StoreUploaderApp(tk.Tk):
                 self.after(0, lambda sc=skip_counter: self.stat_vars["file_skip"].set(str(sc)))
 
             processed_done = total_zips - len(to_process)
-            self.after(0, lambda v=processed_done: self.progress.configure(value=v))
+            self.after(0, lambda v=processed_done: self.progress.configure(maximum=max(total_zips, 1), value=v))
 
             # =================================================================
-            # TAHAP 1: DOWNLOAD SEMUA FILE FTP KE FOLDER LOKAL SEMENTARA
-            #          (Sumber LOKAL tidak perlu download; file di FTP utuh)
+            # PIPELINE PARALEL: DOWNLOAD FTP -> EKSTRAK STREAMING -> UPLOAD SQL
             # =================================================================
             staged_ftp_paths = {}     # {(src_id, zip_name): local_stage_path}
-            failed_download_keys = set()
+            local_items = [
+                item for item in to_process
+                if (item[0].get("tipe_sumber") or "FTP").upper() != "FTP"
+            ]
             ftp_items_to_dl = [
                 item for item in to_process
                 if (item[0].get("tipe_sumber") or "FTP").upper() == "FTP"
             ]
 
+            dl_ready_q = queue.Queue()
+            DL_SENTINEL = object()
+
             if ftp_items_to_dl and not self.stop_requested:
                 staging_dir = self._get_staging_dir()
                 self._cleanup_staging_files()
                 total_ftp_dl = len(ftp_items_to_dl)
-                self.log_console(f"[TAHAP 1/3 - DOWNLOAD FTP] Mengunduh {total_ftp_dl} arsip dari FTP ke folder lokal sementara...")
-                self.after(0, lambda m=total_ftp_dl: self.progress.configure(maximum=max(m, 1), value=0))
+                self.log_console(f"[PIPELINE FTP] Mengunduh {total_ftp_dl} arsip FTP sambil paralel ekstrak & upload ke SQL...")
 
                 ftp_by_src = {}
                 for item in ftp_items_to_dl:
                     ftp_by_src.setdefault(item[0]["id"], []).append(item)
 
-                dl_done = 0
-                for sid, items in ftp_by_src.items():
-                    if self.stop_requested:
-                        break
-                    scfg = items[0][0]
-                    src_label = items[0][1]
+                def _ftp_download_worker():
+                    dl_ftp = None
                     try:
-                        self._safe_close(ftp)
-                        ftp = FTP()
-                        ftp.connect(scfg["host"], int(scfg["port"]), timeout=30)
-                        ftp.login(scfg["user"], scfg["pass"])
-                        ftp.cwd(scfg["direktori"])
-                    except Exception as conn_err:
-                        self.log_console(f"[ERROR] Gagal koneksi {src_label}: {conn_err}")
-                        for _, s_lbl, z_name, m_meta, s_size, s_mtime in items:
-                            dl_done += 1
-                            failed_download_keys.add((sid, z_name))
-                            ctrl_conn = self._record_failed_log(
-                                ctrl_conn, s_lbl, z_name, "(DOWNLOAD FTP)", m_meta, "-", s_size, 0, 0, s_mtime, str(conn_err)
-                            )
-                            self.add_monitor_row(s_lbl, z_name, m_meta["kode_toko"], "(DOWNLOAD FTP)", "-", 0, "-", f"ERROR: {conn_err}")
-                            self.inc_stat("file_err", 1)
-                            self.after(0, lambda v=dl_done: self.progress.configure(value=v))
-                        continue
+                        for sid, items in ftp_by_src.items():
+                            if self.stop_requested:
+                                break
+                            scfg_s = items[0][0]
+                            src_lbl_s = items[0][1]
+                            try:
+                                self._safe_close(dl_ftp)
+                                dl_ftp = FTP()
+                                dl_ftp.connect(scfg_s["host"], int(scfg_s["port"]), timeout=30)
+                                dl_ftp.login(scfg_s["user"], scfg_s["pass"])
+                                dl_ftp.cwd(scfg_s["direktori"])
+                            except Exception as conn_err:
+                                self.log_console(f"[ERROR] Gagal koneksi {src_lbl_s}: {conn_err}")
+                                for item_t in items:
+                                    dl_ready_q.put(("DL_ERR", item_t, str(conn_err)))
+                                continue
 
-                    for _, s_lbl, z_name, m_meta, s_size, s_mtime in items:
-                        if self.stop_requested:
-                            break
-                        dl_done += 1
-                        self.set_status(f"[Tahap 1/3 Download FTP {dl_done}/{total_ftp_dl}] Mengunduh {z_name}...")
-                        final_stage = os.path.join(staging_dir, f"src{sid}_{z_name}")
-                        part_stage = f"{final_stage}.part"
-                        try:
-                            with open(part_stage, "wb") as fp:
-                                ftp.retrbinary(f"RETR {z_name}", fp.write)
-                            dl_size = os.path.getsize(part_stage)
-                            if dl_size <= 0:
-                                raise IOError("Ukuran file hasil download 0 byte.")
-                            os.replace(part_stage, final_stage)
-                            staged_ftp_paths[(sid, z_name)] = final_stage
-                            staged_files_created.append(final_stage)
-                            self.log_console(f"[DOWNLOAD OK] {s_lbl} {z_name} ({format_bytes(dl_size)})")
-                        except Exception as dl_err:
-                            if os.path.exists(part_stage):
-                                try:
-                                    os.remove(part_stage)
-                                except OSError:
-                                    pass
-                            failed_download_keys.add((sid, z_name))
-                            self.log_console(f"[ERROR] Gagal download {z_name} ({s_lbl}): {dl_err}")
-                            ctrl_conn = self._record_failed_log(
-                                ctrl_conn, s_lbl, z_name, "(DOWNLOAD FTP)", m_meta, "-", s_size, 0, 0, s_mtime, str(dl_err)
-                            )
-                            self.add_monitor_row(s_lbl, z_name, m_meta["kode_toko"], "(DOWNLOAD FTP)", "-", 0, "-", f"ERROR: {dl_err}")
-                            self.inc_stat("file_err", 1)
+                            for item_t in items:
+                                if self.stop_requested:
+                                    break
+                                _, s_lbl, z_name, _, _, _ = item_t
+                                final_stage = os.path.join(staging_dir, f"src{sid}_{z_name}")
+                                part_stage = f"{final_stage}.part"
+                                dl_ok = False
+                                last_err = None
+                                for dl_try in range(2):
+                                    try:
+                                        with open(part_stage, "wb") as fp:
+                                            dl_ftp.retrbinary(f"RETR {z_name}", fp.write)
+                                        dl_size = os.path.getsize(part_stage)
+                                        if dl_size <= 0:
+                                            raise IOError("Ukuran file hasil download 0 byte.")
+                                        os.replace(part_stage, final_stage)
+                                        staged_ftp_paths[(sid, z_name)] = final_stage
+                                        staged_files_created.append(final_stage)
+                                        self.log_console(f"[DOWNLOAD OK] {s_lbl} {z_name} ({format_bytes(dl_size)})")
+                                        dl_ready_q.put(("OK", item_t, None))
+                                        dl_ok = True
+                                        break
+                                    except Exception as dl_err:
+                                        last_err = dl_err
+                                        if os.path.exists(part_stage):
+                                            try:
+                                                os.remove(part_stage)
+                                            except OSError:
+                                                pass
+                                        if dl_try == 0 and not self.stop_requested:
+                                            try:
+                                                self._safe_close(dl_ftp)
+                                                dl_ftp = FTP()
+                                                dl_ftp.connect(scfg_s["host"], int(scfg_s["port"]), timeout=30)
+                                                dl_ftp.login(scfg_s["user"], scfg_s["pass"])
+                                                dl_ftp.cwd(scfg_s["direktori"])
+                                                continue
+                                            except Exception:
+                                                pass
+                                        break
+                                if not dl_ok:
+                                    self.log_console(f"[ERROR] Gagal download {z_name} ({s_lbl}): {last_err}")
+                                    dl_ready_q.put(("DL_ERR", item_t, str(last_err)))
+                    finally:
+                        self._safe_close(dl_ftp)
+                        dl_ready_q.put(DL_SENTINEL)
 
-                        self.after(0, lambda v=dl_done: self.progress.configure(value=v))
+                threading.Thread(target=_ftp_download_worker, daemon=True).start()
+            else:
+                dl_ready_q.put(DL_SENTINEL)
 
-                # Tutup koneksi FTP segera setelah semua file terunduh
-                self._safe_close(ftp)
-                ftp = None
-                if not self.stop_requested:
-                    self.log_console("[TAHAP 1/3 SELESAI] Semua file FTP berhasil diunduh ke lokal sementara.")
-
-            # =================================================================
-            # TAHAP 2: EKSTRAK & UPLOAD KE MYSQL
-            # =================================================================
-            upload_queue = [
-                item for item in to_process
-                if (item[0]["id"], item[2]) not in failed_download_keys
-            ]
-
-            self.after(0, lambda: self.progress.configure(maximum=max(total_zips, 1), value=processed_done))
-            if upload_queue and not self.stop_requested:
-                self.log_console(f"[TAHAP 2/3 - EKSTRAK & UPLOAD] Memproses {len(upload_queue)} arsip ke SQL...")
+            if to_process and not self.stop_requested:
+                self.log_console(f"[EKSTRAK & UPLOAD] Memproses {len(to_process)} arsip (batch maks {MULTI_ZIP_BATCH_SIZE} ZIP / {MULTI_ZIP_MAX_ROWS:,} baris)...")
 
             def _extract_archive_from_disk(scfg, src_label, zip_name, meta, src_arc_size, src_mtime):
-                nonlocal skip_counter
+                local_skips = 0
                 tipe = (scfg.get("tipe_sumber") or "FTP").upper()
                 if tipe == "LOKAL":
                     local_zip_path = os.path.join(scfg["direktori"], zip_name)
@@ -4510,7 +4716,7 @@ class StoreUploaderApp(tk.Tk):
 
                             if prev and prev["status"] == "SUCCESS":
                                 if mode_idx == 0:
-                                    skip_counter += 1
+                                    local_skips += 1
                                     continue
                                 elif mode_idx == 1:
                                     prev_crc = int(prev.get("inner_crc") or 0)
@@ -4520,13 +4726,14 @@ class StoreUploaderApp(tk.Tk):
                                     ):
                                         if prev_crc == 0 or int(prev.get("archive_size") or 0) == 0:
                                             log_updates_only.append((src_arc_size, inner_crc, src_mtime, zip_name, inner_base))
-                                        skip_counter += 1
+                                        local_skips += 1
                                         continue
 
-                            raw_content = zf.read(zinfo.filename)
-                            raw_cols, raw_rows = parse_delimited_bytes(raw_content)
+                            raw_cols, raw_rows = parse_delimited_stream(
+                                lambda z_fn=zinfo.filename: zf.open(z_fn, "r")
+                            )
                             if not raw_cols:
-                                skip_counter += 1
+                                local_skips += 1
                                 continue
 
                             safe_table_preview = sanitize_identifier(table_target)
@@ -4541,7 +4748,7 @@ class StoreUploaderApp(tk.Tk):
                                 inner_name=inner_base
                             )
                             if not raw_rows:
-                                skip_counter += 1
+                                local_skips += 1
                                 empty_log_entries.append((
                                     src_label, zip_name, inner_base, meta["kode_toko"],
                                     meta["tgl_str"], safe_table_preview, src_arc_size,
@@ -4550,7 +4757,7 @@ class StoreUploaderApp(tk.Tk):
                                     datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                                 ))
                                 continue
-                            
+
                             final_cols, final_rows, store_col_name = self._prepare_columns_for_store(
                                 raw_cols,
                                 raw_rows,
@@ -4577,7 +4784,7 @@ class StoreUploaderApp(tk.Tk):
                                 "is_update": bool(prev)
                             })
 
-                return parsed_entries, log_updates_only, empty_log_entries
+                return parsed_entries, log_updates_only, empty_log_entries, local_skips
 
             verified_tables_in_run = set()
             pending_rule_locks = {}  # {rule_id: [(col_name, sql_type), ...]}
@@ -4598,7 +4805,7 @@ class StoreUploaderApp(tk.Tk):
                         rules_by_id[rule_id]["locked_columns_json"] = json_str
                 except Exception as lk_err:
                     self.log_console(f"[WARN] Gagal menyimpan kunci kolom rule #{rule_id}: {lk_err}")
-            
+
             def _ensure_cached_schema(entry):
                 tbl_key = entry["safe_table_preview"].lower()
                 safe_tbl = entry["safe_table_preview"]
@@ -4623,23 +4830,14 @@ class StoreUploaderApp(tk.Tk):
                         locked_map_lower = {c.lower(): (c, t) for c, t in locked_defs}
                         new_cols = [fc for fc in entry["final_cols"] if fc.lower() not in locked_map_lower]
 
-                        # 1. Buat tabel langsung dari kuncian jika belum diverifikasi di sesi ini (1x per tabel)
                         if tbl_key not in verified_tables_in_run:
                             with target_conn.cursor() as cur:
                                 col_ddl = [f"`{c}` {t} NULL" for c, t in locked_defs]
-                                actual_store = locked_map_lower.get(entry["store_col_name"].lower(), (None, None))[0]
-                                date_cand = None
-                                for cand in DATE_COL_CANDIDATES:
-                                    if cand.lower() in locked_map_lower and locked_map_lower[cand.lower()][1].upper().startswith(("DATE", "DATETIME", "TIMESTAMP")):
-                                        date_cand = locked_map_lower[cand.lower()][0]
-                                        break
-
                                 cur.execute(
                                     f"CREATE TABLE IF NOT EXISTS `{safe_tbl}` ({', '.join(col_ddl)}) "
                                     f"ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci ROW_FORMAT=DYNAMIC"
                                 )
 
-                        # 2. Jika ada kolom baru (update versi file), tambahkan kolom baru saja
                         if new_cols:
                             new_col_indices = [i for i, fc in enumerate(entry["final_cols"]) if fc in new_cols]
                             sub_rows = [[r[i] for i in new_col_indices] for r in entry["final_rows"]]
@@ -4676,7 +4874,7 @@ class StoreUploaderApp(tk.Tk):
 
                         if tbl_key not in verified_tables_in_run or new_cols:
                             with target_conn.cursor() as cur:
-                                self._ensure_join_indexes(cur, safe_tbl, all_locked_cols, active_types, actual_store, date_col)
+                                self._ensure_join_indexes(cur, safe_tbl, all_locked_cols, active_types, actual_store, date_col, minimal=True)
                             verified_tables_in_run.add(tbl_key)
 
                         res = (safe_tbl, active_types, date_col)
@@ -4730,8 +4928,73 @@ class StoreUploaderApp(tk.Tk):
                     pending_rule_locks[r_id] = merged_defs
                 return res
 
+            def _apply_auto_widen_columns(safe_tbl, active_types, date_col, widen_needs, rule_obj):
+                tbl_key = safe_tbl.lower()
+                alter_clauses = []
+                alter_logs = []
+                for col_name, cand_type in widen_needs.items():
+                    cur_type = active_types.get(col_name, "VARCHAR(30)")
+                    wider = resolve_wider_sql_type(cur_type, cand_type, is_new_empty=False)
+                    if wider:
+                        alter_clauses.append(f"MODIFY COLUMN `{col_name}` {wider} NULL")
+                        alter_logs.append(f"`{col_name}`: {cur_type} -> {wider}")
+                        active_types[col_name] = wider.upper()
+
+                if not alter_clauses:
+                    return date_col
+
+                with target_conn.cursor() as cur:
+                    cur.execute(f"ALTER TABLE `{safe_tbl}` {', '.join(alter_clauses)}")
+                self.log_console(f"[AUTO WIDEN] `{safe_tbl}`: {', '.join(alter_logs)}")
+
+                if date_col and date_col in widen_needs and active_types.get(date_col, "").startswith("VARCHAR"):
+                    date_col = None
+
+                table_schema_cache[tbl_key] = (safe_tbl, active_types, date_col)
+
+                if rule_obj:
+                    r_id = rule_obj["id"]
+                    if (rule_obj.get("schema_locked") or "n").lower() == "y" and rule_obj.get("locked_columns_json"):
+                        try:
+                            ldefs = json.loads(rule_obj["locked_columns_json"])
+                            for pair in ldefs:
+                                if pair[0] in active_types:
+                                    pair[1] = active_types[pair[0]]
+                            _save_rule_lock_to_db(r_id, ldefs)
+                        except Exception:
+                            pass
+                    elif r_id in pending_rule_locks:
+                        for pair in pending_rule_locks[r_id]:
+                            if pair[0] in active_types:
+                                pair[1] = active_types[pair[0]]
+
+                return date_col
+
+            def _iter_safe_chunks(all_rows):
+                max_bytes = max(256 * 1024, int(self._target_max_packet * 0.5))
+                total_len = len(all_rows)
+                i = 0
+                while i < total_len:
+                    end = min(i + INSERT_CHUNK_SIZE, total_len)
+                    est_bytes = 0
+                    safe_end = i
+                    while safe_end < end:
+                        row_est = 64
+                        for cell in all_rows[safe_end]:
+                            if cell is not None:
+                                row_est += len(str(cell)) + 4
+                        if safe_end > i and (est_bytes + row_est) > max_bytes:
+                            break
+                        est_bytes += row_est
+                        safe_end += 1
+                    yield all_rows[i:safe_end]
+                    i = safe_end
+
+            session_files_ok = 0
+            session_files_err = 0
+
             def _commit_multi_zip_batch(zip_batch_items):
-                nonlocal ctrl_conn, target_conn
+                nonlocal ctrl_conn, target_conn, session_files_ok
                 all_entries = [ent for _, ents in zip_batch_items for ent in ents]
                 if not all_entries:
                     return
@@ -4750,22 +5013,39 @@ class StoreUploaderApp(tk.Tk):
 
                         if prepared_items is None:
                             temp_prepared = []
-                            normalizer_cache = {}
                             for ent in all_entries:
-                                safe_tbl, active_types, date_col = _ensure_cached_schema(ent)
-                                actual_map = {k.lower(): k for k in active_types.keys()}
-                                insert_cols = [actual_map.get(c.lower(), c) for c in ent["final_cols"]]
-                                norm_key = (safe_tbl, tuple(insert_cols))
-                                if norm_key not in normalizer_cache:
-                                    normalizer_cache[norm_key] = build_fast_row_normalizer(insert_cols, active_types)
-                                conv_fn = normalizer_cache[norm_key]
-                                norm_rows = [conv_fn(r) for r in ent["final_rows"]]
-                                ent["safe_table"] = safe_tbl
-                                ent["insert_cols"] = insert_cols
-                                ent["norm_rows"] = norm_rows
-                                ent["_store_col_actual"] = actual_map.get(ent["store_col_name"].lower(), ent["store_col_name"])
-                                ent["_date_col_actual"] = date_col
-                                ent["_date_col_type"] = active_types.get(date_col, "DATE").upper() if date_col else ""
+                                if ent.get("norm_rows") is None:
+                                    safe_tbl, active_types, date_col = _ensure_cached_schema(ent)
+                                    actual_map = {k.lower(): k for k in active_types.keys()}
+                                    insert_cols = [actual_map.get(c.lower(), c) for c in ent["final_cols"]]
+                                    norm_rows, widen_needs, bad_stats = normalize_rows_accurate(
+                                        ent["final_rows"], insert_cols, active_types
+                                    )
+                                    if widen_needs:
+                                        rule_obj = rules_by_id.get(ent.get("rule_id"))
+                                        date_col = _apply_auto_widen_columns(
+                                            safe_tbl, active_types, date_col, widen_needs, rule_obj
+                                        )
+                                        norm_rows, _, bad_stats = normalize_rows_accurate(
+                                            ent["final_rows"], insert_cols, active_types
+                                        )
+                                    if bad_stats:
+                                        warn_parts = [
+                                            f"{col} ({cnt}x {klbl}, cth: '{smpl}')"
+                                            for col, (cnt, smpl, klbl) in bad_stats.items()
+                                        ]
+                                        self.log_console(
+                                            f"[WARN DATA] {ent['zip_name']}/{ent['inner_base']}: {', '.join(warn_parts)} -> diisi NULL"
+                                        )
+
+                                    ent.pop("final_rows", None)
+                                    ent["safe_table"] = safe_tbl
+                                    ent["insert_cols"] = insert_cols
+                                    ent["norm_rows"] = norm_rows
+                                    ent["row_count"] = len(norm_rows)
+                                    ent["_store_col_actual"] = actual_map.get(ent["store_col_name"].lower(), ent["store_col_name"])
+                                    ent["_date_col_actual"] = date_col
+                                    ent["_date_col_type"] = active_types.get(date_col, "DATE").upper() if date_col else ""
                                 temp_prepared.append(ent)
                             prepared_items = temp_prepared
 
@@ -4824,7 +5104,21 @@ class StoreUploaderApp(tk.Tk):
                                                 (*st_list, dv)
                                             )
 
-                                # 2. Gabungkan baris lintas toko per signature kolom & insert per 5.000 baris
+                                    if grp["stores_no_date"]:
+                                        st_list = sorted(grp["stores_no_date"])
+                                        st_ph = ", ".join(["%s"] * len(st_list))
+                                        if dcol:
+                                            tcur.execute(
+                                                f"DELETE FROM `{safe_tbl}` WHERE `{scol}` IN ({st_ph}) AND `{dcol}` IS NULL",
+                                                tuple(st_list)
+                                            )
+                                        else:
+                                            tcur.execute(
+                                                f"DELETE FROM `{safe_tbl}` WHERE `{scol}` IN ({st_ph})",
+                                                tuple(st_list)
+                                            )
+
+                                # 2. Gabungkan baris lintas toko per signature kolom & insert sesuai batas max_allowed_packet
                                 by_col_sig = {}
                                 for ent in grp["items"]:
                                     if ent["norm_rows"]:
@@ -4835,10 +5129,11 @@ class StoreUploaderApp(tk.Tk):
                                     cols_sql = ", ".join(f"`{c}`" for c in col_sig)
                                     ph_sql = ", ".join(["%s"] * len(col_sig))
                                     sql_ins = f"INSERT INTO `{safe_tbl}` ({cols_sql}) VALUES ({ph_sql})"
-                                    for b_start in range(0, len(all_rows), INSERT_CHUNK_SIZE):
+                                    for chunk in _iter_safe_chunks(all_rows):
                                         if self.stop_requested:
                                             raise InterruptedError("Proses dihentikan oleh pengguna.")
-                                        tcur.executemany(sql_ins, all_rows[b_start:b_start + INSERT_CHUNK_SIZE])
+                                        tcur.executemany(sql_ins, chunk)
+                                by_col_sig.clear()
 
                         # 1x COMMIT untuk seluruh batch multi-toko
                         target_conn.commit()
@@ -4860,12 +5155,16 @@ class StoreUploaderApp(tk.Tk):
                             continue
                         raise
 
+                # Bebaskan norm_rows dari RAM segera setelah COMMIT berhasil
+                for ent in prepared_items:
+                    ent.pop("norm_rows", None)
+
                 # Catat seluruh log_upload batch dalam 1x executemany
                 now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 log_params = [
                     (
                         ent["src_label"], ent["zip_name"], ent["inner_base"], ent["meta"]["kode_toko"],
-                        ent["meta"]["tgl_str"], ent["safe_table"], len(ent["norm_rows"]),
+                        ent["meta"]["tgl_str"], ent["safe_table"], ent["row_count"],
                         ent["src_arc_size"], ent["inner_size"], ent["inner_crc"], ent["src_mtime"],
                         "Re-upload/Update" if ent["is_update"] else "Upload Baru", now_str
                     )
@@ -4903,48 +5202,77 @@ class StoreUploaderApp(tk.Tk):
                             continue
                         raise
 
+                session_files_ok += len(prepared_items)
                 self.inc_stat("file_ok", len(prepared_items))
                 for ent in prepared_items:
                     self.add_monitor_row(
                         ent["src_label"], ent["zip_name"], ent["meta"]["kode_toko"],
-                        ent["inner_base"], ent["safe_table"], len(ent["norm_rows"]),
+                        ent["inner_base"], ent["safe_table"], ent["row_count"],
                         format_bytes(ent["inner_size"]), "UPDATED" if ent["is_update"] else "SUCCESS"
                     )
-                total_rows_batch = sum(len(e["norm_rows"]) for e in prepared_items)
+                total_rows_batch = sum(e["row_count"] for e in prepared_items)
                 self.log_console(
                     f"[BATCH OK] {batch_desc} -> {len(prepared_items)} file ({total_rows_batch:,} baris) tersimpan."
                 )
 
-            # Prefetch pembacaan & ekstraksi ZIP dari disk (kapasitas antrean 45 ZIP)
+            # Prefetch pembacaan & ekstraksi ZIP dari disk (kapasitas antrean hemat RAM)
             self._ensure_control_indexes(ctrl_conn)
-            prefetch_q = queue.Queue(maxsize=45)
+            prefetch_q = queue.Queue(maxsize=PREFETCH_QUEUE_SIZE)
             SENTINEL = object()
+
+            def _process_one_archive(item_args):
+                scfg_i, src_lbl_i, zip_n_i, meta_i, s_arc_i, s_mt_i = item_args
+                try:
+                    entries, crc_upd, empty_logs, local_skips = _extract_archive_from_disk(
+                        scfg_i, src_lbl_i, zip_n_i, meta_i, s_arc_i, s_mt_i
+                    )
+                    prefetch_q.put(("OK", item_args, entries, crc_upd, empty_logs, local_skips, None))
+                except Exception as arc_err:
+                    prefetch_q.put(("ERR", item_args, None, None, None, 0, arc_err))
 
             def _disk_prefetch_producer():
                 try:
-                    for item_args in upload_queue:
+                    for item_args in local_items:
                         if self.stop_requested:
                             break
-                        scfg, src_label, zip_name, meta, src_arc_size, src_mtime = item_args
-                        try:
-                            entries, crc_upd, empty_logs = _extract_archive_from_disk(
-                                scfg, src_label, zip_name, meta, src_arc_size, src_mtime
-                            )
-                            prefetch_q.put(("OK", item_args, entries, crc_upd, empty_logs, None))
-                        except Exception as arc_err:
-                            prefetch_q.put(("ERR", item_args, None, None, None, arc_err))
+                        _process_one_archive(item_args)
+
+                    while True:
+                        pkt_dl = dl_ready_q.get()
+                        if pkt_dl is DL_SENTINEL:
+                            break
+                        if self.stop_requested:
+                            continue
+                        dl_kind, item_args, dl_err = pkt_dl
+                        if dl_kind == "DL_ERR":
+                            prefetch_q.put(("DL_ERR", item_args, None, None, None, 0, dl_err))
+                        else:
+                            _process_one_archive(item_args)
                 finally:
                     prefetch_q.put(SENTINEL)
 
             threading.Thread(target=_disk_prefetch_producer, daemon=True).start()
 
-            processed_done += len(failed_download_keys)
             zip_batch_buffer = []
             crc_upd_buffer = []
             buffered_rows = 0
+            staged_cleaned_count = 0
+
+            def _cleanup_batch_staging(batch_items):
+                nonlocal staged_cleaned_count
+                for b_item_args, _ in batch_items:
+                    b_scfg = b_item_args[0]
+                    if (b_scfg.get("tipe_sumber") or "FTP").upper() == "FTP":
+                        fp = staged_ftp_paths.pop((b_scfg["id"], b_item_args[2]), None)
+                        if fp and os.path.isfile(fp):
+                            try:
+                                os.remove(fp)
+                                staged_cleaned_count += 1
+                            except OSError:
+                                pass
 
             def _flush_zip_batch():
-                nonlocal ctrl_conn, target_conn, zip_batch_buffer, crc_upd_buffer, buffered_rows
+                nonlocal ctrl_conn, target_conn, zip_batch_buffer, crc_upd_buffer, buffered_rows, session_files_err
                 if crc_upd_buffer:
                     try:
                         ctrl_conn = self._ensure_conn_alive(ctrl_conn, self.get_control_conn)
@@ -4993,6 +5321,9 @@ class StoreUploaderApp(tk.Tk):
                                     _commit_multi_zip_batch([(b_item_args, [ent])])
                                 except Exception as single_err:
                                     self._safe_rollback(target_conn)
+                                    ent.pop("final_rows", None)
+                                    ent.pop("norm_rows", None)
+                                    session_files_err += 1
                                     self.inc_stat("file_err", 1)
                                     self.add_monitor_row(
                                         b_src_label, b_zip_name, b_meta["kode_toko"],
@@ -5005,6 +5336,8 @@ class StoreUploaderApp(tk.Tk):
                                         ent["table_target"], b_arc_size, ent["inner_size"],
                                         ent["inner_crc"], b_mtime, str(single_err)
                                     )
+                finally:
+                    _cleanup_batch_staging(batch_to_run)
 
             while True:
                 pkt = prefetch_q.get()
@@ -5013,17 +5346,28 @@ class StoreUploaderApp(tk.Tk):
                 if self.stop_requested:
                     continue
 
-                kind, item_args, entries, crc_upd, empty_logs, arc_err = pkt
+                kind, item_args, entries, crc_upd, empty_logs, local_skips, arc_err = pkt
                 scfg, src_label, zip_name, meta, src_arc_size, src_mtime = item_args
                 processed_done += 1
+                if local_skips:
+                    skip_counter += local_skips
 
-                self.set_status(f"[Tahap 2/3 Upload {processed_done}/{total_zips}] Memproses {zip_name} ({meta['kode_toko']})...")
+                self.set_status(f"[Upload {processed_done}/{total_zips}] Memproses {zip_name} ({meta['kode_toko']})...")
 
-                if kind == "ERR":
+                if kind == "DL_ERR":
+                    ctrl_conn = self._record_failed_log(
+                        ctrl_conn, src_label, zip_name, "(DOWNLOAD FTP)", meta, "-", src_arc_size, 0, 0, src_mtime, str(arc_err)
+                    )
+                    self.add_monitor_row(src_label, zip_name, meta["kode_toko"], "(DOWNLOAD FTP)", "-", 0, "-", f"ERROR: {arc_err}")
+                    session_files_err += 1
+                    self.inc_stat("file_err", 1)
+                elif kind == "ERR":
                     self.log_console(f"[ERROR] {zip_name} ({src_label}): {arc_err}")
                     ctrl_conn = self._record_failed_log(ctrl_conn, src_label, zip_name, "(ARSIP ZIP)", meta, "-", src_arc_size, 0, 0, src_mtime, str(arc_err))
                     self.add_monitor_row(src_label, zip_name, meta["kode_toko"], "(ARSIP ZIP)", "-", 0, "-", f"ERROR: {arc_err}")
+                    session_files_err += 1
                     self.inc_stat("file_err", 1)
+                    _cleanup_batch_staging([(item_args, [])])
                 else:
                     if empty_logs:
                         try:
@@ -5053,6 +5397,8 @@ class StoreUploaderApp(tk.Tk):
                     if entries:
                         zip_batch_buffer.append((item_args, entries))
                         buffered_rows += sum(len(e["final_rows"]) for e in entries)
+                    else:
+                        _cleanup_batch_staging([(item_args, [])])
 
                     if len(zip_batch_buffer) >= MULTI_ZIP_BATCH_SIZE or buffered_rows >= MULTI_ZIP_MAX_ROWS:
                         try:
@@ -5080,12 +5426,9 @@ class StoreUploaderApp(tk.Tk):
                 self.log_console(f"[SCHEMA LOCK] {len(pending_rule_locks)} aturan tabel berhasil dikunci untuk upload tanggal berikutnya.")
                 self.after(0, self.load_master_files)
 
-            # =================================================================
-            # TAHAP 3: HAPUS FILE HASIL DOWNLOAD DI STAGING LOKAL SAJA
-            #          (File asli di FTP maupun folder sumber LOKAL tetap utuh)
-            # =================================================================
+            # Bersihkan sisa file download di staging lokal
             if staged_files_created:
-                deleted_cnt = 0
+                deleted_cnt = staged_cleaned_count
                 for fp in staged_files_created:
                     if os.path.isfile(fp):
                         try:
@@ -5094,10 +5437,11 @@ class StoreUploaderApp(tk.Tk):
                         except OSError:
                             pass
                 staged_files_created.clear()
-                self.log_console(
-                    f"[TAHAP 3/3 - BERSIHKAN DOWNLOAD LOKAL] {deleted_cnt} file hasil download di `_staging_ftp` "
-                    f"telah dihapus (file di FTP & folder sumber tetap utuh)."
-                )
+                if deleted_cnt > 0:
+                    self.log_console(
+                        f"[BERSIHKAN STAGING] {deleted_cnt} file download sementara di `_staging_ftp` "
+                        f"telah dihapus (file di FTP & folder sumber tetap utuh)."
+                    )
 
             if not self.stop_requested:
                 self._source_snapshots.update(new_snapshots)
@@ -5105,11 +5449,12 @@ class StoreUploaderApp(tk.Tk):
             self.set_status("Proses selesai." if not self.stop_requested else "Proses dihentikan oleh pengguna.", force=True)
             if self.stop_requested:
                 self.log_console("=== PROSES DIHENTIKAN OLEH PENGGUNA ===")
-            elif not is_auto or int(self.stat_vars["file_ok"].get()) > 0:
+            elif not is_auto or session_files_ok > 0:
                 self.log_console("=== PROSES SELESAI ===")
 
-            self.load_upload_logs_async()
-            self.refresh_per_table_monitor_async()
+            if not is_auto or session_files_ok > 0 or session_files_err > 0:
+                self.load_upload_logs_async()
+                self.refresh_per_table_monitor_async()
 
         except Exception as e:
             self.log_console(f"[FATAL ERROR] {repr(e)}\n{traceback.format_exc()}")
