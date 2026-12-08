@@ -79,6 +79,30 @@ def resource_path(relative_path):
     base_path = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
     return os.path.join(base_path, relative_path)
 
+def _pymysql_connect_compat(**kwargs):
+    """Otomatis turun ke charset='utf8' jika server MySQL lama (< 5.5.3) menolak 'utf8mb4'."""
+    try:
+        return pymysql.connect(**kwargs)
+    except pymysql.err.OperationalError as err:
+        if err.args and err.args[0] == 1115 and kwargs.get("charset") == "utf8mb4":
+            fallback_kwargs = dict(kwargs)
+            fallback_kwargs["charset"] = "utf8"
+            return pymysql.connect(**fallback_kwargs)
+        raise
+
+def _get_ddl_charset_clauses(conn):
+    """Mengembalikan klausa CHARACTER SET untuk CREATE DATABASE & CREATE TABLE sesuai kemampuan server."""
+    cs = (conn.character_set_name() or "").lower() if conn else ""
+    if cs == "utf8mb4":
+        return (
+            "CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci",
+            "DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci ROW_FORMAT=DYNAMIC",
+        )
+    return (
+        "CHARACTER SET utf8 COLLATE utf8_general_ci",
+        "DEFAULT CHARSET=utf8 COLLATE=utf8_general_ci",
+    )
+
 PREFIX_TOKO_MAP = {
     "H": "T",
     "F": "F",
@@ -2005,9 +2029,8 @@ class StoreUploaderApp(tk.Tk):
                     sock.ioctl(socket.SIO_KEEPALIVE_VALS, (1, 15000, 5000))
         except Exception:
             pass
-
     def get_control_conn(self):
-        conn = pymysql.connect(
+        conn = _pymysql_connect_compat(
             host=self.control_cfg["host"],
             port=int(self.control_cfg["port"]),
             user=self.control_cfg["user"],
@@ -2038,7 +2061,7 @@ class StoreUploaderApp(tk.Tk):
         )
         if target_db:
             kwargs["database"] = target_db
-        conn = pymysql.connect(**kwargs)
+        conn = _pymysql_connect_compat(**kwargs)
         self._enable_tcp_keepalive(conn)
         self._optimize_target_session(conn)
         return conn
@@ -2110,7 +2133,7 @@ class StoreUploaderApp(tk.Tk):
         return reconnect_fn()
 
     def ensure_control_tables(self):
-        conn = pymysql.connect(
+        conn = _pymysql_connect_compat(
             host=self.control_cfg["host"],
             port=int(self.control_cfg["port"]),
             user=self.control_cfg["user"],
@@ -2124,7 +2147,8 @@ class StoreUploaderApp(tk.Tk):
         self._enable_tcp_keepalive(conn)
         db_name = sanitize_identifier(self.control_cfg["database"], "db_retail_etl")
         with conn.cursor() as cur:
-            cur.execute(f"CREATE DATABASE IF NOT EXISTS `{db_name}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
+            db_cs_clause, _ = _get_ddl_charset_clauses(conn)
+            cur.execute(f"CREATE DATABASE IF NOT EXISTS `{db_name}` {db_cs_clause}")
             cur.execute(f"USE `{db_name}`")
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS master_ftp (
@@ -2494,7 +2518,7 @@ class StoreUploaderApp(tk.Tk):
             if not sql_cfg:
                 return
 
-            t_conn = pymysql.connect(
+            t_conn = _pymysql_connect_compat(
                 host=sql_cfg["host"],
                 port=int(sql_cfg["port"]),
                 user=sql_cfg["user"],
@@ -2784,7 +2808,7 @@ class StoreUploaderApp(tk.Tk):
 
             if sql_cfg and unique_tbl_names:
                 try:
-                    t_conn = pymysql.connect(
+                    t_conn = _pymysql_connect_compat(
                         host=sql_cfg["host"],
                         port=int(sql_cfg["port"]),
                         user=sql_cfg["user"],
@@ -3812,7 +3836,7 @@ class StoreUploaderApp(tk.Tk):
                     self.log_console(f"[ERROR] {label} gagal: {fe}")
 
             self.log_console(f"Menguji koneksi DB Data Harian {sql_cfg['host']}:{sql_cfg['port']}...")
-            t_conn = pymysql.connect(
+            t_conn = _pymysql_connect_compat(
                 host=sql_cfg["host"],
                 port=int(sql_cfg["port"]),
                 user=sql_cfg["user"],
@@ -3823,7 +3847,8 @@ class StoreUploaderApp(tk.Tk):
             )
             with t_conn.cursor() as cur:
                 target_db = sanitize_identifier(sql_cfg["database_name"], "db_retail_data")
-                cur.execute(f"CREATE DATABASE IF NOT EXISTS `{target_db}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
+                db_cs_clause, _ = _get_ddl_charset_clauses(t_conn)
+                cur.execute(f"CREATE DATABASE IF NOT EXISTS `{target_db}` {db_cs_clause}")
             self._safe_close(t_conn)
             self.log_console(f"[OK] DB Data Harian terhubung! Database `{sql_cfg['database_name']}` siap.")
             self.after(0, lambda: messagebox.showinfo(
@@ -3949,9 +3974,10 @@ class StoreUploaderApp(tk.Tk):
                         elif sql_type == "BIGINT UNSIGNED":
                             sql_type = "BIGINT"
                     col_defs.append(f"`{c}` {sql_type} NULL")
+                _, tbl_cs_clause = _get_ddl_charset_clauses(target_conn)
                 ddl = (
                     f"CREATE TABLE `{safe_table}` ({', '.join(col_defs)}) "
-                    f"ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci ROW_FORMAT=DYNAMIC"
+                    f"ENGINE=InnoDB {tbl_cs_clause}"
                 )
                 cur.execute(ddl)
                 self.log_console(f"[CREATE TABLE] `{safe_table}` dibuat ({len(cols)} kolom).")
@@ -4459,7 +4485,8 @@ class StoreUploaderApp(tk.Tk):
             target_db = sanitize_identifier(sql_cfg["database_name"], "db_retail_data")
             init_conn = self._open_target_conn(sql_cfg)
             with init_conn.cursor() as cur:
-                cur.execute(f"CREATE DATABASE IF NOT EXISTS `{target_db}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
+                db_cs_clause, _ = _get_ddl_charset_clauses(init_conn)
+                cur.execute(f"CREATE DATABASE IF NOT EXISTS `{target_db}` {db_cs_clause}")
             init_conn.commit()
             self._safe_close(init_conn)
 
@@ -4833,9 +4860,10 @@ class StoreUploaderApp(tk.Tk):
                         if tbl_key not in verified_tables_in_run:
                             with target_conn.cursor() as cur:
                                 col_ddl = [f"`{c}` {t} NULL" for c, t in locked_defs]
+                                _, tbl_cs_clause = _get_ddl_charset_clauses(target_conn)
                                 cur.execute(
                                     f"CREATE TABLE IF NOT EXISTS `{safe_tbl}` ({', '.join(col_ddl)}) "
-                                    f"ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci ROW_FORMAT=DYNAMIC"
+                                    f"ENGINE=InnoDB {tbl_cs_clause}"
                                 )
 
                         if new_cols:
