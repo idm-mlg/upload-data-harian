@@ -1340,6 +1340,9 @@ class StoreUploaderApp(tk.Tk):
         self._target_max_packet = 4 * 1024 * 1024
         self._monitor_refresh_lock = threading.Lock()
         self._monitor_refresh_running = False
+        self._monitor_refresh_pending = None
+        self._date_filter_after_id = None
+        self._date_filter_changed_entry = None
         self._source_snapshots = {}          # {src_id: {filename: (size, mtime)}}
         self._pending_changed_files = set()  # File spesifik yang baru terdeteksi berubah/masuk
         self._retrigger_after_current = False
@@ -1553,15 +1556,27 @@ class StoreUploaderApp(tk.Tk):
         self.ent_tgl_dari = ttk.Entry(row1, width=11, font=("Segoe UI", 9))
         self.ent_tgl_dari.insert(0, h_minus_1)
         self.ent_tgl_dari.pack(side="left", padx=(4, 2))
+        self.ent_tgl_dari.bind("<KeyRelease>", self._schedule_date_filter_refresh, add="+")
+        self.ent_tgl_dari.bind("<<Paste>>", self._schedule_date_filter_refresh, add="+")
+        self.ent_tgl_dari.bind("<Return>", self._commit_date_filter_refresh)
         FluentButton(row1, text="📅", width=3, variant="secondary", pady=2, padx=4,
-                     command=lambda: DatePickerPopup(self, self.ent_tgl_dari, self._on_date_changed)).pack(side="left", padx=(0, 8))
+                     command=lambda: DatePickerPopup(
+                         self, self.ent_tgl_dari,
+                         lambda _new_date: self._on_date_changed(self.ent_tgl_dari)
+                     )).pack(side="left", padx=(0, 8))
 
         ttk.Label(row1, text="Sampai Tgl:", style="Card.TLabel").pack(side="left")
         self.ent_tgl_sampai = ttk.Entry(row1, width=11, font=("Segoe UI", 9))
         self.ent_tgl_sampai.insert(0, h_minus_1)
         self.ent_tgl_sampai.pack(side="left", padx=(4, 2))
+        self.ent_tgl_sampai.bind("<KeyRelease>", self._schedule_date_filter_refresh, add="+")
+        self.ent_tgl_sampai.bind("<<Paste>>", self._schedule_date_filter_refresh, add="+")
+        self.ent_tgl_sampai.bind("<Return>", self._commit_date_filter_refresh)
         FluentButton(row1, text="📅", width=3, variant="secondary", pady=2, padx=4,
-                     command=lambda: DatePickerPopup(self, self.ent_tgl_sampai, self._on_date_changed)).pack(side="left", padx=(0, 6))
+                     command=lambda: DatePickerPopup(
+                         self, self.ent_tgl_sampai,
+                         lambda _new_date: self._on_date_changed(self.ent_tgl_sampai)
+                     )).pack(side="left", padx=(0, 6))
 
         FluentButton(row1, text="H-1", variant="subtle", pady=2, padx=8,
                      command=lambda: self._apply_quick_date_preset("H1")).pack(side="left", padx=(0, 10))
@@ -2390,7 +2405,33 @@ class StoreUploaderApp(tk.Tk):
     # =========================================================================
     # STORE DROPDOWN (toko_thnbln) & VALID STORE SET PER BULAN
     # =========================================================================
-    def _on_date_changed(self, _new_date_str=None):
+    def _schedule_date_filter_refresh(self, event=None):
+        if event is not None and event.widget in (self.ent_tgl_dari, self.ent_tgl_sampai):
+            self._date_filter_changed_entry = event.widget
+        if self._date_filter_after_id is not None:
+            self.after_cancel(self._date_filter_after_id)
+        self._date_filter_after_id = self.after(500, self._commit_date_filter_refresh)
+
+    def _commit_date_filter_refresh(self, event=None):
+        self._date_filter_after_id = None
+        if event is not None and event.widget in (self.ent_tgl_dari, self.ent_tgl_sampai):
+            self._date_filter_changed_entry = event.widget
+        self._on_date_changed(self._date_filter_changed_entry)
+
+    def _on_date_changed(self, changed_entry=None):
+        if self._date_filter_after_id is not None:
+            self.after_cancel(self._date_filter_after_id)
+            self._date_filter_after_id = None
+        try:
+            dt_dari = datetime.strptime(self.ent_tgl_dari.get().strip(), "%Y-%m-%d").date()
+            dt_sampai = datetime.strptime(self.ent_tgl_sampai.get().strip(), "%Y-%m-%d").date()
+        except ValueError:
+            return
+        if dt_dari > dt_sampai:
+            self.log_console("[INFO] Tanggal akhir tidak boleh lebih kecil dari tanggal awal.")
+            return
+        if changed_entry is self.ent_tgl_dari:
+            return
         self._source_snapshots.clear()
         self.refresh_store_dropdown_async()
         self.refresh_per_table_monitor_async()
@@ -2698,15 +2739,17 @@ class StoreUploaderApp(tk.Tk):
     # MONITOR PER TABLE SQL
     # =========================================================================
     def refresh_per_table_monitor_async(self):
-        with self._monitor_refresh_lock:
-            if self._monitor_refresh_running:
-                return
-            self._monitor_refresh_running = True
         tgl_dari_str = self.ent_tgl_dari.get().strip()
         tgl_sampai_str = self.ent_tgl_sampai.get().strip()
+        refresh_args = (tgl_dari_str, tgl_sampai_str)
+        with self._monitor_refresh_lock:
+            if self._monitor_refresh_running:
+                self._monitor_refresh_pending = refresh_args
+                return
+            self._monitor_refresh_running = True
         threading.Thread(
             target=self._worker_refresh_per_table_monitor,
-            args=(tgl_dari_str, tgl_sampai_str),
+            args=refresh_args,
             daemon=True
         ).start()
   
@@ -2957,7 +3000,16 @@ class StoreUploaderApp(tk.Tk):
             self.log_console(f"[WARN] Gagal refresh monitor per tabel: {e}")
         finally:
             with self._monitor_refresh_lock:
-                self._monitor_refresh_running = False
+                pending_args = self._monitor_refresh_pending
+                self._monitor_refresh_pending = None
+                if pending_args is None:
+                    self._monitor_refresh_running = False
+            if pending_args is not None:
+                threading.Thread(
+                    target=self._worker_refresh_per_table_monitor,
+                    args=pending_args,
+                    daemon=True
+                ).start()
 
     def optimize_active_tables_async(self):
         tgl_dari_str = self.ent_tgl_dari.get().strip()
