@@ -1351,7 +1351,7 @@ class StoreUploaderApp(tk.Tk):
 
         self._setup_styles()
         self._build_ui()
-        self.after(150, self.initial_load_async)
+        self.after(150, lambda: self.initial_load_async(run_ddl=True))
         self.after(1000, self._auto_watch_tick)
 
     def _set_window_icon(self):
