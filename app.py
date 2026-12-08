@@ -11,6 +11,7 @@ import calendar
 import zipfile
 import threading
 import traceback
+import zlib
 from ftplib import FTP, error_perm
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, date, timedelta
@@ -339,9 +340,43 @@ def parse_archive_filename(filename):
     }
 
 
+def parse_file_t_filename(filename):
+    match = re.fullmatch(r"([A-Z0-9]{4})(\d{4})\.([A-Z0-9]{3})", filename.strip(), flags=re.IGNORECASE)
+    if not match:
+        return None
+
+    kode_toko, yymm, extension = (part.upper() for part in match.groups())
+    if extension != kode_toko[-3:]:
+        return None
+    try:
+        period_start = datetime.strptime(f"{yymm}01", "%y%m%d").date()
+    except ValueError:
+        return None
+
+    period_end = period_start.replace(day=calendar.monthrange(period_start.year, period_start.month)[1])
+    return {
+        "kode_toko": kode_toko,
+        "tgl_obj": period_start,
+        "tgl_str": period_start.strftime("%Y-%m-%d"),
+        "yymmdd": period_start.strftime("%y%m%d"),
+        "ddmmyy": period_start.strftime("%d%m%y"),
+        "yymm": yymm,
+        "mmyy": period_start.strftime("%m%y"),
+        "mmdd": period_start.strftime("%m%d"),
+        "ddmm": period_start.strftime("%d%m"),
+        "is_file_t": True,
+        "period_end": period_end,
+    }
+
+
+def _is_file_t_rule(rule_name):
+    return re.sub(r"\s+", "", str(rule_name or "")).lower() == "filet"
+
+
 def resolve_pattern(pattern_str, meta):
     res = pattern_str.strip()
     replacements = [
+        ("kode_toko", meta.get("kode_toko", "")),
         ("thnblntgl", meta["yymmdd"]),
         ("tglblnthn", meta["ddmmyy"]),
         ("thnbln", meta["yymm"]),
@@ -965,7 +1000,7 @@ def infer_locked_column_defs(cols, rows):
 # SNAPSHOT HELPER (LOKAL & FTP)
 # =============================================================================
 def scan_local_snapshot(base_dir):
-    """Mengambil snapshot {nama_file: (ukuran_byte, mtime_ns)} seluruh arsip valid di folder lokal."""
+    """Mengambil snapshot arsip ZIP dan file T valid dari folder lokal."""
     snap = {}
     if not os.path.isdir(base_dir):
         raise FileNotFoundError(f"Direktori tidak ditemukan: {base_dir}")
@@ -974,7 +1009,7 @@ def scan_local_snapshot(base_dir):
             if not entry.is_file():
                 continue
             bname = entry.name
-            if not parse_archive_filename(bname):
+            if not parse_archive_filename(bname) and not parse_file_t_filename(bname):
                 continue
             try:
                 st = entry.stat()
@@ -2768,6 +2803,8 @@ class StoreUploaderApp(tk.Tk):
         seen = set()
 
         for r in rules:
+            if _is_file_t_rule(r.get("nama_file")):
+                continue
             raw_pat = r["nama_table"].strip()
             pat_low = raw_pat.lower()
             is_daily_pat = ("thnblntgl" in pat_low) or ("tglblnthn" in pat_low)
@@ -2828,6 +2865,7 @@ class StoreUploaderApp(tk.Tk):
             with ctrl_conn.cursor() as cur:
                 cur.execute("SELECT * FROM master_nama_file WHERE LOWER(uplod)='y' ORDER BY id ASC")
                 rules = cur.fetchall()
+                file_t_rules = [r for r in rules if _is_file_t_rule(r.get("nama_file"))]
                 cur.execute("SELECT * FROM master_sql WHERE LOWER(is_active)='y' ORDER BY id ASC LIMIT 1")
                 sql_cfg = cur.fetchone()
 
@@ -2840,9 +2878,63 @@ class StoreUploaderApp(tk.Tk):
                     GROUP BY nama_table
                 """, (dt_dari.strftime("%Y-%m-%d"), dt_sampai.strftime("%Y-%m-%d")))
                 log_stats = {r["nama_table"].lower(): r for r in cur.fetchall()}
+                file_t_logs = []
+                if file_t_rules:
+                    month_start = min(dt_dari, dt_sampai).replace(day=1)
+                    max_date = max(dt_dari, dt_sampai)
+                    month_end = max_date.replace(
+                        day=calendar.monthrange(max_date.year, max_date.month)[1]
+                    )
+                    cur.execute("""
+                        SELECT nama_file_zip, nama_table, kode_toko, jumlah_baris
+                        FROM log_upload
+                        WHERE status = 'SUCCESS'
+                          AND tgl_data BETWEEN %s AND %s
+                          AND nama_file_zip LIKE '________.___'
+                    """, (month_start.strftime("%Y-%m-%d"), month_end.strftime("%Y-%m-%d")))
+                    file_t_logs = cur.fetchall()
             self._safe_close(ctrl_conn)
 
-            table_targets, _ = self._build_monitor_table_targets(rules, dt_dari, dt_sampai)
+            file_t_stats = {}
+            file_t_targets = {}
+            for log_row in file_t_logs:
+                meta = parse_file_t_filename(log_row["nama_file_zip"])
+                if not meta or meta["period_end"] < min(dt_dari, dt_sampai) or meta["tgl_obj"] > max(dt_dari, dt_sampai):
+                    continue
+                expected_tables = {
+                    sanitize_identifier(resolve_pattern(rule["nama_table"], meta)).lower()
+                    for rule in file_t_rules
+                }
+                table_key = log_row["nama_table"].lower()
+                if table_key not in expected_tables:
+                    continue
+
+                stat = file_t_stats.setdefault(table_key, {"stores": set(), "total_baris": 0})
+                stat["stores"].add(log_row["kode_toko"])
+                stat["total_baris"] += int(log_row["jumlah_baris"] or 0)
+
+                period_start = max(min(dt_dari, dt_sampai), meta["tgl_obj"])
+                period_end = min(max(dt_dari, dt_sampai), meta["period_end"])
+                d1 = period_start.strftime("%Y-%m-%d")
+                d2 = period_end.strftime("%Y-%m-%d")
+                label = d1 if d1 == d2 else f"{d1[8:10]}/{d1[5:7]}..{d2[8:10]}/{d2[5:7]}"
+                file_t_targets[(table_key, d1, d2)] = (
+                    log_row["nama_table"], True, d1, d2, label
+                )
+
+            for table_key, stat in file_t_stats.items():
+                log_stats[table_key] = {
+                    "jml_toko": len(stat["stores"]),
+                    "total_baris": stat["total_baris"],
+                }
+
+            regular_rules = [r for r in rules if not _is_file_t_rule(r.get("nama_file"))]
+            table_targets, _ = self._build_monitor_table_targets(regular_rules, dt_dari, dt_sampai)
+            existing_target_keys = {(t[0].lower(), t[2], t[3]) for t in table_targets}
+            table_targets.extend(
+                target for key, target in file_t_targets.items()
+                if key not in existing_target_keys
+            )
             unique_tbl_names = list(dict.fromkeys(t[0] for t in table_targets))
 
             table_db_sizes = {}
@@ -4313,7 +4405,10 @@ class StoreUploaderApp(tk.Tk):
 
         return kept_rows, skipped_count
 
-    def _prepare_columns_for_store(self, raw_file_cols, raw_data_rows, kode_toko, tgl_str="", table_pattern="", resolved_table_name=""):
+    def _prepare_columns_for_store(
+        self, raw_file_cols, raw_data_rows, kode_toko, tgl_str="", table_pattern="",
+        resolved_table_name="", store_col_default=None, add_date_if_missing=True
+    ):
         cols = list(raw_file_cols)
         rows = raw_data_rows
 
@@ -4337,7 +4432,9 @@ class StoreUploaderApp(tk.Tk):
                 break
 
         if not found_store_col:
-            if pat_lower.startswith("bnl_") or tbl_lower.startswith("bnl_"):
+            if store_col_default:
+                target_store_col = store_col_default
+            elif pat_lower.startswith("bnl_") or tbl_lower.startswith("bnl_"):
                 target_store_col = "KODETOKO"
             elif pat_lower.startswith("st_") or tbl_lower.startswith("st_"):
                 target_store_col = "KODE_TOKO"
@@ -4367,7 +4464,7 @@ class StoreUploaderApp(tk.Tk):
             return (_parse_date_fast(val) is not None) or (_parse_datetime_fast(val) is not None)
 
         if not date_col_indices:
-            if tgl_str:
+            if tgl_str and add_date_if_missing:
                 cols.append("TANGGAL")
                 for r in rows:
                     r.append(tgl_str)
@@ -4486,7 +4583,7 @@ class StoreUploaderApp(tk.Tk):
             pending_hint = set(self._pending_changed_files)
             self._pending_changed_files.clear()
 
-            raw_candidates = []  # (scfg, src_label, zip_name, meta, arc_size, arc_mtime)
+            raw_candidates = []  # (scfg, src_label, file_name, meta, file_size, file_mtime)
             new_snapshots = {}
             any_source_changed = False
 
@@ -4518,12 +4615,22 @@ class StoreUploaderApp(tk.Tk):
                             if bname not in changed_in_src and bname not in pending_hint:
                                 continue
                         meta = parse_archive_filename(bname)
+                        if not meta and tipe == "LOKAL":
+                            meta = parse_file_t_filename(bname)
                         if not meta:
                             continue
-                        if tgl_dari and meta["tgl_obj"] < tgl_dari:
-                            continue
-                        if tgl_sampai and meta["tgl_obj"] > tgl_sampai:
-                            continue
+                        if meta.get("is_file_t"):
+                            if not any(_is_file_t_rule(r.get("nama_file")) for r in file_rules):
+                                continue
+                            if tgl_dari and meta["period_end"] < tgl_dari:
+                                continue
+                            if tgl_sampai and meta["tgl_obj"] > tgl_sampai:
+                                continue
+                        else:
+                            if tgl_dari and meta["tgl_obj"] < tgl_dari:
+                                continue
+                            if tgl_sampai and meta["tgl_obj"] > tgl_sampai:
+                                continue
                         if filter_toko and meta["kode_toko"] != filter_toko:
                             continue
                         raw_candidates.append((scfg, src_label, bname, meta, arc_size, arc_mtime))
@@ -4560,8 +4667,14 @@ class StoreUploaderApp(tk.Tk):
                         self.log_console(f"[MASTER TOKO] Memuat {len(smap)} toko cabang dari `toko{yymm}`.")
                 allowed_set = valid_stores_cache[yymm]
                 if allowed_set is not None and meta["kode_toko"] not in allowed_set:
-                    ignored_other_branch += 1
-                    continue
+                    if meta.get("is_file_t"):
+                        self.log_console(
+                            f"[FILE T] {item[2]} tetap diproses dengan kode toko dari nama file "
+                            "(tidak terdaftar di tokothnbln)."
+                        )
+                    else:
+                        ignored_other_branch += 1
+                        continue
                 candidates.append(item)
 
             if ignored_other_branch > 0:
@@ -4597,18 +4710,27 @@ class StoreUploaderApp(tk.Tk):
             # Cek riwayat log_upload agar file yang identik tidak diunduh ulang (batasi rentang tanggal kandidat)
             ctrl_conn = self._ensure_conn_alive(ctrl_conn, self.get_control_conn)
             bulk_logs_by_zip = {}
+            file_t_names = [c[2] for c in candidates if c[3].get("is_file_t")]
             with ctrl_conn.cursor() as cur:
                 if tgl_dari and tgl_sampai:
+                    log_query = """
+                        SELECT nama_file_zip, nama_file_dalam, nama_table, archive_size, file_size, inner_crc, file_mtime, status
+                        FROM log_upload WHERE tgl_data BETWEEN %s AND %s
+                    """
+                    log_params = [tgl_dari.strftime("%Y-%m-%d"), tgl_sampai.strftime("%Y-%m-%d")]
+                    if file_t_names:
+                        placeholders = ", ".join(["%s"] * len(file_t_names))
+                        log_query += f" OR nama_file_zip IN ({placeholders})"
+                        log_params.extend(file_t_names)
                     cur.execute(
-                        """SELECT nama_file_zip, nama_file_dalam, archive_size, file_size, inner_crc, file_mtime, status
-                           FROM log_upload WHERE tgl_data BETWEEN %s AND %s""",
-                        (tgl_dari.strftime("%Y-%m-%d"), tgl_sampai.strftime("%Y-%m-%d"))
+                        log_query,
+                        log_params
                     )
                 elif candidates:
                     min_cand_d = min(c[3]["tgl_obj"] for c in candidates).strftime("%Y-%m-%d")
                     max_cand_d = max(c[3]["tgl_obj"] for c in candidates).strftime("%Y-%m-%d")
                     cur.execute(
-                        """SELECT nama_file_zip, nama_file_dalam, archive_size, file_size, inner_crc, file_mtime, status
+                        """SELECT nama_file_zip, nama_file_dalam, nama_table, archive_size, file_size, inner_crc, file_mtime, status
                            FROM log_upload WHERE tgl_data BETWEEN %s AND %s""",
                         (min_cand_d, max_cand_d)
                     )
@@ -4626,12 +4748,26 @@ class StoreUploaderApp(tk.Tk):
             for scfg, src_label, zip_name, meta, src_arc_size, src_mtime in candidates:
                 logged_map = bulk_logs_by_zip.get(zip_name, {})
                 logged_valid_files = {k: v for k, v in logged_map.items() if k != "(ARSIP ZIP)"}
+                file_t_target_changed = False
+                if meta.get("is_file_t"):
+                    file_t_rules = [r for r in file_rules if _is_file_t_rule(r.get("nama_file"))]
+                    if len(file_t_rules) != 1:
+                        file_t_target_changed = True
+                    else:
+                        expected_table = sanitize_identifier(
+                            resolve_pattern(file_t_rules[0]["nama_table"], meta)
+                        ).lower()
+                        file_t_target_changed = any(
+                            str(entry.get("nama_table") or "").lower() != expected_table
+                            for entry in logged_valid_files.values()
+                            if entry.get("status") == "SUCCESS"
+                        )
 
-                if mode_idx == 0 and logged_valid_files and all(v["status"] == "SUCCESS" for v in logged_valid_files.values()):
+                if mode_idx == 0 and not file_t_target_changed and logged_valid_files and all(v["status"] == "SUCCESS" for v in logged_valid_files.values()):
                     skip_counter += len(logged_valid_files)
                     continue
 
-                if mode_idx == 1 and logged_valid_files and all(v["status"] == "SUCCESS" for v in logged_valid_files.values()):
+                if mode_idx == 1 and not file_t_target_changed and logged_valid_files and all(v["status"] == "SUCCESS" for v in logged_valid_files.values()):
                     sample_log = next(iter(logged_valid_files.values()))
                     logged_arc = int(sample_log.get("archive_size") or 0)
                     same_arc_size = (src_arc_size > 0 and logged_arc == src_arc_size)
@@ -4767,6 +4903,89 @@ class StoreUploaderApp(tk.Tk):
                 parsed_entries = []
                 log_updates_only = []
                 empty_log_entries = []
+
+                if meta.get("is_file_t"):
+                    if tipe != "LOKAL":
+                        raise ValueError("File T hanya boleh diproses dari direktori lokal.")
+                    file_t_rules = [r for r in file_rules if _is_file_t_rule(r.get("nama_file"))]
+                    if len(file_t_rules) != 1:
+                        raise ValueError(
+                            f"File T memerlukan tepat satu aturan Prefix FileT; ditemukan {len(file_t_rules)}."
+                        )
+
+                    crc_value = 0
+                    with open(local_zip_path, "rb") as fp:
+                        for chunk in iter(lambda: fp.read(1024 * 1024), b""):
+                            crc_value = zlib.crc32(chunk, crc_value)
+                    inner_crc = crc_value & 0xFFFFFFFF
+                    inner_size = os.path.getsize(local_zip_path)
+                    prev = logged_valid_files.get(zip_name)
+                    rule = file_t_rules[0]
+                    table_target = resolve_pattern(rule["nama_table"], meta)
+                    safe_table_preview = sanitize_identifier(table_target)
+                    target_changed = (
+                        prev is not None
+                        and str(prev.get("nama_table") or "").lower() != safe_table_preview.lower()
+                    )
+                    if target_changed:
+                        self.log_console(
+                            f"[FILE T] Target tabel berubah dari `{prev.get('nama_table')}` "
+                            f"menjadi `{safe_table_preview}`; file akan diproses ulang."
+                        )
+                    if prev and prev["status"] == "SUCCESS" and not target_changed:
+                        if mode_idx == 0:
+                            return parsed_entries, log_updates_only, empty_log_entries, 1
+                        if mode_idx == 1:
+                            prev_crc = int(prev.get("inner_crc") or 0)
+                            prev_size = int(prev.get("file_size") or 0)
+                            unchanged = (
+                                prev_crc > 0 and prev_crc == inner_crc and prev_size == inner_size
+                            ) or (
+                                prev_crc == 0 and prev_size == inner_size
+                                and int(prev.get("archive_size") or 0) == src_arc_size
+                            )
+                            if unchanged:
+                                if (
+                                    prev_crc != inner_crc
+                                    or int(prev.get("archive_size") or 0) != src_arc_size
+                                    or prev.get("file_mtime") != src_mtime
+                                ):
+                                    log_updates_only.append(
+                                        (src_arc_size, inner_crc, src_mtime, zip_name, zip_name)
+                                    )
+                                return parsed_entries, log_updates_only, empty_log_entries, 1
+
+                    raw_cols, raw_rows = parse_delimited_stream(lambda: open(local_zip_path, "rb"))
+                    if not raw_cols:
+                        return parsed_entries, log_updates_only, empty_log_entries, 1
+
+                    final_cols, final_rows, store_col_name = self._prepare_columns_for_store(
+                        raw_cols,
+                        raw_rows,
+                        meta["kode_toko"],
+                        table_pattern=rule["nama_table"],
+                        resolved_table_name=safe_table_preview,
+                        store_col_default="KODE_TOKO",
+                        add_date_if_missing=False
+                    )
+                    parsed_entries.append({
+                        "rule_id": rule["id"],
+                        "src_label": src_label,
+                        "zip_name": zip_name,
+                        "inner_base": zip_name,
+                        "meta": meta,
+                        "table_target": table_target,
+                        "safe_table_preview": safe_table_preview,
+                        "final_cols": final_cols,
+                        "final_rows": final_rows,
+                        "store_col_name": store_col_name,
+                        "src_arc_size": src_arc_size,
+                        "inner_size": inner_size,
+                        "inner_crc": inner_crc,
+                        "src_mtime": src_mtime,
+                        "is_update": bool(prev)
+                    })
+                    return parsed_entries, log_updates_only, empty_log_entries, local_skips
 
                 with zipfile.ZipFile(local_zip_path, "r") as zf:
                     zip_infos = {os.path.basename(zi.filename): zi for zi in zf.infolist() if not zi.is_dir()}
