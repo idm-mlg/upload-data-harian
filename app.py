@@ -1887,11 +1887,17 @@ class StoreUploaderApp(tk.Tk):
         self.ent_mf_retensi.insert(0, "12")
         self.ent_mf_retensi.grid(row=0, column=9, padx=4)
 
-        FluentButton(form, text="Simpan", variant="primary", command=self.save_master_file).grid(row=0, column=10, padx=(10, 3))
-        FluentButton(form, text="Baru", variant="secondary", command=self.clear_master_file_form).grid(row=0, column=11, padx=3)
-        FluentButton(form, text="Hapus", variant="danger_subtle", command=self.delete_master_file).grid(row=0, column=12, padx=3)
-        FluentButton(form, text="Reset Kunci Kolom", variant="secondary", command=self.reset_selected_schema_lock).grid(row=0, column=13, padx=3)
-        FluentButton(form, text="Jalankan Hapus Otomatis", variant="subtle", command=lambda: self.run_retention_cleanup_async(silent=False)).grid(row=0, column=14, padx=(6, 0))
+        form.columnconfigure(1, weight=1)
+        form.columnconfigure(3, weight=1)
+        actions = ttk.Frame(form)
+        actions.grid(row=1, column=0, columnspan=10, sticky="w", pady=(8, 0))
+        FluentButton(actions, text="Simpan", variant="primary", command=self.save_master_file).pack(side="left", padx=(0, 4))
+        FluentButton(actions, text="Baru", variant="secondary", command=self.clear_master_file_form).pack(side="left", padx=4)
+        FluentButton(actions, text="Hapus", variant="danger_subtle", command=self.delete_master_file).pack(side="left", padx=4)
+        FluentButton(actions, text="Reset Kunci Kolom", variant="secondary", command=self.reset_selected_schema_lock).pack(side="left", padx=4)
+        FluentButton(actions, text="Jalankan Hapus Otomatis", variant="subtle", command=lambda: self.run_retention_cleanup_async(silent=False)).pack(side="left", padx=4)
+        FluentButton(actions, text="Import Pengaturan", variant="secondary", command=self.import_master_file_settings).pack(side="left", padx=(12, 4))
+        FluentButton(actions, text="Export Pengaturan", variant="secondary", command=self.export_master_file_settings).pack(side="left", padx=4)
 
         tbl_wrap = ttk.Frame(self.tab_files)
         tbl_wrap.pack(fill="both", expand=True)
@@ -3668,6 +3674,225 @@ class StoreUploaderApp(tk.Tk):
             self.refresh_per_table_monitor_async()
         except Exception as e:
             messagebox.showerror("Error", f"Gagal menyimpan aturan file: {e}")
+
+    def export_master_file_settings(self):
+        path = filedialog.asksaveasfilename(
+            title="Export Pengaturan Master Nama File",
+            defaultextension=".json",
+            initialfile="pengaturan_master_nama_file.json",
+            filetypes=[("JSON", "*.json"), ("Semua file", "*.*")]
+        )
+        if not path:
+            return
+
+        conn = None
+        try:
+            conn = self.get_control_conn()
+            with conn.cursor() as cur:
+                rows = self._fetch_master_file_rows(cur)
+            settings = [
+                {
+                    "nama_file": row["nama_file"],
+                    "nama_table": row["nama_table"],
+                    "uplod": (row.get("uplod") or "y").lower(),
+                    "auto_hapus": (row.get("auto_hapus") or "n").lower(),
+                    "retensi_bulan": int(row.get("retensi_bulan") or 12),
+                    "schema_locked": (row.get("schema_locked") or "n").lower(),
+                    "locked_columns_json": row.get("locked_columns_json")
+                }
+                for row in rows
+            ]
+            document = {
+                "format": "upload-data-harian.master-nama-file",
+                "version": 1,
+                "exported_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "settings": settings
+            }
+            with open(path, "w", encoding="utf-8", newline="") as output:
+                json.dump(document, output, ensure_ascii=False, indent=2)
+                output.write("\n")
+            messagebox.showinfo("Export Berhasil", f"{len(settings)} aturan berhasil diexport ke:\n{path}")
+        except Exception as e:
+            messagebox.showerror("Export Gagal", f"Gagal mengekspor pengaturan: {e}")
+        finally:
+            self._safe_close(conn)
+
+    def _validate_master_file_settings_import(self, document):
+        if not isinstance(document, dict):
+            raise ValueError("Format file pengaturan tidak valid.")
+        version = document.get("version")
+        if (
+            document.get("format") != "upload-data-harian.master-nama-file"
+            or isinstance(version, bool)
+            or version != 1
+        ):
+            raise ValueError("Format atau versi file pengaturan tidak didukung.")
+
+        settings = document.get("settings")
+        if not isinstance(settings, list):
+            raise ValueError("Daftar `settings` tidak valid.")
+
+        normalized = []
+        seen_prefixes = set()
+        identifier_re = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,59}$")
+        sql_type_re = re.compile(
+            r"^(?:CHAR|VARCHAR|TINYINT|SMALLINT|MEDIUMINT|INT|BIGINT|DECIMAL|DATE|DATETIME|TIMESTAMP|TIME|DOUBLE|FLOAT|TEXT|MEDIUMTEXT|LONGTEXT)"
+            r"(?:\(\d+(?:\s*,\s*\d+)?\))?(?: UNSIGNED)?$",
+            re.IGNORECASE
+        )
+
+        for index, item in enumerate(settings, 1):
+            if not isinstance(item, dict):
+                raise ValueError(f"Aturan nomor {index} bukan objek JSON.")
+
+            nama_file = item.get("nama_file")
+            nama_table = item.get("nama_table")
+            if not isinstance(nama_file, str) or not nama_file.strip() or len(nama_file.strip()) > 100:
+                raise ValueError(f"Prefix aturan nomor {index} kosong atau melebihi 100 karakter.")
+            if not isinstance(nama_table, str) or not nama_table.strip() or len(nama_table.strip()) > 100:
+                raise ValueError(f"Nama tabel aturan nomor {index} kosong atau melebihi 100 karakter.")
+
+            prefix_key = nama_file.strip().casefold()
+            if prefix_key in seen_prefixes:
+                raise ValueError(f"Prefix `{nama_file.strip()}` muncul lebih dari sekali di file.")
+            seen_prefixes.add(prefix_key)
+
+            flags = {}
+            for key, default in (("uplod", "y"), ("auto_hapus", "n"), ("schema_locked", "n")):
+                value = item.get(key, default)
+                if not isinstance(value, str) or value.strip().lower() not in ("y", "n"):
+                    raise ValueError(f"Nilai `{key}` pada aturan `{nama_file.strip()}` harus y atau n.")
+                flags[key] = value.strip().lower()
+
+            retention = item.get("retensi_bulan", 12)
+            if (
+                isinstance(retention, bool)
+                or not isinstance(retention, int)
+                or retention < 1
+                or retention > 2147483647
+            ):
+                raise ValueError(f"Retensi aturan `{nama_file.strip()}` harus angka bulat antara 1 dan 2.147.483.647.")
+
+            locked_json = item.get("locked_columns_json")
+            if locked_json is not None:
+                if not isinstance(locked_json, str):
+                    raise ValueError(f"Skema terkunci aturan `{nama_file.strip()}` tidak valid.")
+                try:
+                    locked_defs = json.loads(locked_json)
+                except (TypeError, ValueError) as err:
+                    raise ValueError(f"JSON skema terkunci aturan `{nama_file.strip()}` rusak: {err}")
+                if not isinstance(locked_defs, list):
+                    raise ValueError(f"Daftar kolom terkunci aturan `{nama_file.strip()}` tidak valid.")
+                seen_columns = set()
+                for definition in locked_defs:
+                    if (
+                        not isinstance(definition, list)
+                        or len(definition) != 2
+                        or not isinstance(definition[0], str)
+                        or not identifier_re.fullmatch(definition[0])
+                        or not isinstance(definition[1], str)
+                        or not sql_type_re.fullmatch(definition[1].strip())
+                    ):
+                        raise ValueError(f"Definisi kolom terkunci aturan `{nama_file.strip()}` tidak valid.")
+                    column_key = definition[0].lower()
+                    if column_key in seen_columns:
+                        raise ValueError(f"Kolom `{definition[0]}` berulang pada skema aturan `{nama_file.strip()}`.")
+                    seen_columns.add(column_key)
+                locked_json = json.dumps(locked_defs, ensure_ascii=False)
+
+            normalized.append({
+                "nama_file": nama_file.strip(),
+                "nama_table": nama_table.strip(),
+                "uplod": flags["uplod"],
+                "auto_hapus": flags["auto_hapus"],
+                "retensi_bulan": retention,
+                "schema_locked": flags["schema_locked"],
+                "locked_columns_json": locked_json
+            })
+        return normalized
+
+    def import_master_file_settings(self):
+        path = filedialog.askopenfilename(
+            title="Import Pengaturan Master Nama File",
+            filetypes=[("JSON", "*.json"), ("Semua file", "*.*")]
+        )
+        if not path:
+            return
+
+        conn = None
+        try:
+            with open(path, "r", encoding="utf-8-sig") as input_file:
+                document = json.load(input_file)
+            settings = self._validate_master_file_settings_import(document)
+            if not settings:
+                messagebox.showinfo("Import Pengaturan", "File tidak berisi aturan untuk diimport.")
+                return
+
+            if not messagebox.askyesno(
+                "Konfirmasi Import",
+                f"{len(settings)} aturan akan diimport.\n"
+                "Aturan dengan prefix yang sama akan diperbarui; aturan lain tidak dihapus.\n"
+                "Lanjutkan?"
+            ):
+                return
+
+            conn = self.get_control_conn()
+            with conn.cursor() as cur:
+                self._ensure_master_file_schema_cols(cur)
+            conn.commit()
+            conn.autocommit(False)
+            with conn.cursor() as cur:
+                cur.execute("SELECT id, nama_file FROM master_nama_file ORDER BY id ASC")
+                existing = {}
+                for row in cur.fetchall():
+                    existing_name = str(row.get("nama_file") or "").strip()
+                    key = existing_name.casefold()
+                    if key in existing:
+                        raise ValueError(f"Prefix duplikat `{existing_name}` sudah ada di database.")
+                    existing[key] = row["id"]
+
+                inserted = 0
+                updated = 0
+                for item in settings:
+                    row_id = existing.get(item["nama_file"].casefold())
+                    if row_id is None:
+                        cur.execute(
+                            """INSERT INTO master_nama_file
+                               (nama_file, nama_table, uplod, auto_hapus, retensi_bulan, schema_locked, locked_columns_json)
+                               VALUES (%s, %s, %s, %s, %s, %s, %s)""",
+                            (
+                                item["nama_file"], item["nama_table"], item["uplod"],
+                                item["auto_hapus"], item["retensi_bulan"], item["schema_locked"],
+                                item["locked_columns_json"]
+                            )
+                        )
+                        inserted += 1
+                    else:
+                        cur.execute(
+                            """UPDATE master_nama_file
+                               SET nama_table=%s, uplod=%s, auto_hapus=%s, retensi_bulan=%s,
+                                   schema_locked=%s, locked_columns_json=%s
+                               WHERE id=%s""",
+                            (
+                                item["nama_table"], item["uplod"], item["auto_hapus"],
+                                item["retensi_bulan"], item["schema_locked"], item["locked_columns_json"],
+                                row_id
+                            )
+                        )
+                        updated += 1
+            conn.commit()
+            self.load_master_files()
+            self.refresh_per_table_monitor_async()
+            messagebox.showinfo(
+                "Import Berhasil",
+                f"Pengaturan berhasil diimport.\nDitambahkan: {inserted}\nDiperbarui: {updated}"
+            )
+        except Exception as e:
+            if conn:
+                self._safe_rollback(conn)
+            messagebox.showerror("Import Gagal", f"Gagal mengimport pengaturan: {e}")
+        finally:
+            self._safe_close(conn)
 
     def delete_master_file(self):
         sel = self.tree_files.selection()
