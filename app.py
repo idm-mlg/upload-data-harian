@@ -999,6 +999,14 @@ def infer_locked_column_defs(cols, rows):
 # =============================================================================
 # SNAPSHOT HELPER (LOKAL & FTP)
 # =============================================================================
+def _file_crc32(path):
+    crc_value = 0
+    with open(path, "rb") as fp:
+        for chunk in iter(lambda: fp.read(1024 * 1024), b""):
+            crc_value = zlib.crc32(chunk, crc_value)
+    return crc_value & 0xFFFFFFFF
+
+
 def scan_local_snapshot(base_dir):
     """Mengambil snapshot arsip ZIP dan file T valid dari folder lokal."""
     snap = {}
@@ -1013,7 +1021,10 @@ def scan_local_snapshot(base_dir):
                 continue
             try:
                 st = entry.stat()
-                snap[bname] = (int(st.st_size), str(int(st.st_mtime_ns)))
+                mtime_token = str(int(st.st_mtime_ns))
+                if parse_file_t_filename(bname):
+                    mtime_token = f"{mtime_token}:{_file_crc32(entry.path)}"
+                snap[bname] = (int(st.st_size), mtime_token)
             except OSError:
                 continue
     return snap
@@ -4620,11 +4631,8 @@ class StoreUploaderApp(tk.Tk):
                         if not meta:
                             continue
                         if meta.get("is_file_t"):
+                            arc_mtime = arc_mtime.split(":", 1)[0]
                             if not any(_is_file_t_rule(r.get("nama_file")) for r in file_rules):
-                                continue
-                            if tgl_dari and meta["period_end"] < tgl_dari:
-                                continue
-                            if tgl_sampai and meta["tgl_obj"] > tgl_sampai:
                                 continue
                         else:
                             if tgl_dari and meta["tgl_obj"] < tgl_dari:
@@ -4763,11 +4771,12 @@ class StoreUploaderApp(tk.Tk):
                             if entry.get("status") == "SUCCESS"
                         )
 
-                if mode_idx == 0 and not file_t_target_changed and logged_valid_files and all(v["status"] == "SUCCESS" for v in logged_valid_files.values()):
+                is_file_t = bool(meta.get("is_file_t"))
+                if not is_file_t and mode_idx == 0 and not file_t_target_changed and logged_valid_files and all(v["status"] == "SUCCESS" for v in logged_valid_files.values()):
                     skip_counter += len(logged_valid_files)
                     continue
 
-                if mode_idx == 1 and not file_t_target_changed and logged_valid_files and all(v["status"] == "SUCCESS" for v in logged_valid_files.values()):
+                if not is_file_t and mode_idx == 1 and not file_t_target_changed and logged_valid_files and all(v["status"] == "SUCCESS" for v in logged_valid_files.values()):
                     sample_log = next(iter(logged_valid_files.values()))
                     logged_arc = int(sample_log.get("archive_size") or 0)
                     same_arc_size = (src_arc_size > 0 and logged_arc == src_arc_size)
@@ -4913,11 +4922,7 @@ class StoreUploaderApp(tk.Tk):
                             f"File T memerlukan tepat satu aturan Prefix FileT; ditemukan {len(file_t_rules)}."
                         )
 
-                    crc_value = 0
-                    with open(local_zip_path, "rb") as fp:
-                        for chunk in iter(lambda: fp.read(1024 * 1024), b""):
-                            crc_value = zlib.crc32(chunk, crc_value)
-                    inner_crc = crc_value & 0xFFFFFFFF
+                    inner_crc = _file_crc32(local_zip_path)
                     inner_size = os.path.getsize(local_zip_path)
                     prev = logged_valid_files.get(zip_name)
                     rule = file_t_rules[0]
@@ -4933,27 +4938,17 @@ class StoreUploaderApp(tk.Tk):
                             f"menjadi `{safe_table_preview}`; file akan diproses ulang."
                         )
                     if prev and prev["status"] == "SUCCESS" and not target_changed:
-                        if mode_idx == 0:
+                        prev_crc = int(prev.get("inner_crc") or 0)
+                        prev_size = int(prev.get("file_size") or 0)
+                        if prev_crc > 0 and prev_crc == inner_crc and prev_size == inner_size:
+                            if (
+                                int(prev.get("archive_size") or 0) != src_arc_size
+                                or prev.get("file_mtime") != src_mtime
+                            ):
+                                log_updates_only.append(
+                                    (src_arc_size, inner_crc, src_mtime, zip_name, zip_name)
+                                )
                             return parsed_entries, log_updates_only, empty_log_entries, 1
-                        if mode_idx == 1:
-                            prev_crc = int(prev.get("inner_crc") or 0)
-                            prev_size = int(prev.get("file_size") or 0)
-                            unchanged = (
-                                prev_crc > 0 and prev_crc == inner_crc and prev_size == inner_size
-                            ) or (
-                                prev_crc == 0 and prev_size == inner_size
-                                and int(prev.get("archive_size") or 0) == src_arc_size
-                            )
-                            if unchanged:
-                                if (
-                                    prev_crc != inner_crc
-                                    or int(prev.get("archive_size") or 0) != src_arc_size
-                                    or prev.get("file_mtime") != src_mtime
-                                ):
-                                    log_updates_only.append(
-                                        (src_arc_size, inner_crc, src_mtime, zip_name, zip_name)
-                                    )
-                                return parsed_entries, log_updates_only, empty_log_entries, 1
 
                     raw_cols, raw_rows = parse_delimited_stream(lambda: open(local_zip_path, "rb"))
                     if not raw_cols:
@@ -5362,10 +5357,13 @@ class StoreUploaderApp(tk.Tk):
                                 "date_col_type": ent["_date_col_type"],
                                 "by_date_stores": {},      # {date_val: set(kode_toko)}
                                 "stores_no_date": set(),   # set(kode_toko)
+                                "stores_replace_all": set(),
                                 "items": []
                             })
 
-                            if date_col and norm_rows:
+                            if ent["meta"].get("is_file_t"):
+                                grp["stores_replace_all"].add(kdtk)
+                            elif date_col and norm_rows:
                                 d_idx = next((i for i, c in enumerate(insert_cols) if c.lower() == date_col.lower()), None)
                                 if d_idx is not None:
                                     found_dates = {str(nr[d_idx])[:10] for nr in norm_rows if nr[d_idx] is not None}
@@ -5389,6 +5387,14 @@ class StoreUploaderApp(tk.Tk):
 
                                 # 1. Hapus data lama secara presisi per (tanggal, daftar_toko) memakai index komposit
                                 if scol:
+                                    if grp["stores_replace_all"]:
+                                        st_list = sorted(grp["stores_replace_all"])
+                                        st_ph = ", ".join(["%s"] * len(st_list))
+                                        tcur.execute(
+                                            f"DELETE FROM `{safe_tbl}` WHERE `{scol}` IN ({st_ph})",
+                                            tuple(st_list)
+                                        )
+
                                     for dv, st_set in sorted(grp["by_date_stores"].items()):
                                         st_list = sorted(st_set)
                                         st_ph = ", ".join(["%s"] * len(st_list))
