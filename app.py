@@ -153,6 +153,7 @@ FIXED_COLUMN_TYPES = {
     "docno": "VARCHAR(10)",
     "bukti_no": "VARCHAR(10)",
     "div": "CHAR(2)",
+    "divisi": "CHAR(2)",
     "kons": "CHAR(1)",
     "nik": "INT(10) UNSIGNED",
     "nik_o1": "INT(10) UNSIGNED",
@@ -4661,10 +4662,16 @@ class StoreUploaderApp(tk.Tk):
         pat_lower = (table_pattern or "").strip().lower()
         tbl_lower = (resolved_table_name or "").strip().lower()
 
-        # Khusus tabel wt_*: ubah kolom docno -> bukti_no
+        # Khusus tabel wt_*: ubah docno -> bukti_no dan div -> divisi
         if pat_lower.startswith("wt_") or tbl_lower.startswith("wt_"):
             cols = [
-                ("BUKTI_NO" if c.isupper() else "bukti_no") if c.strip().lower() == "docno" else c
+                (
+                    ("BUKTI_NO" if c.isupper() else "bukti_no")
+                    if c.strip().lower() == "docno"
+                    else ("DIVISI" if c.isupper() else "divisi")
+                    if c.strip().lower() == "div"
+                    else c
+                )
                 for c in cols
             ]
 
