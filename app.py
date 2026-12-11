@@ -1119,7 +1119,6 @@ class FluentButton(tk.Button):
         super().__init__(parent, **cfg)
         self.bind("<Enter>", self._on_enter)
         self.bind("<Leave>", self._on_leave)
-        self.after(2000, lambda: check_for_updates(self, APP_VERSION, silent_if_latest=True))
 
     def _on_enter(self, _e):
         if str(self["state"]) != "disabled":
@@ -1402,6 +1401,7 @@ class StoreUploaderApp(tk.Tk):
         self._build_ui()
         self.after(150, lambda: self.initial_load_async(run_ddl=True))
         self.after(1000, self._auto_watch_tick)
+        self.after(2000, lambda: check_for_updates(self, APP_VERSION, silent_if_latest=True))
 
     def _set_window_icon(self):
         try:
@@ -1559,6 +1559,16 @@ class StoreUploaderApp(tk.Tk):
         )
         self.lbl_target_db_badge.bind("<Button-1>", lambda _e: self.notebook.select(self.tab_config))
         self.lbl_target_db_badge.pack(side="left")
+
+        self.btn_cek_update = FluentButton(
+            db_badges,
+            text="Cek Update",
+            variant="subtle",
+            pady=2,
+            padx=10,
+            command=lambda: check_for_updates(self, APP_VERSION, silent_if_latest=False),
+        )
+        self.btn_cek_update.pack(side="left", padx=(8, 0))
 
         self.notebook = ttk.Notebook(self)
         self.notebook.pack(fill="both", expand=True, padx=14, pady=(10, 12))
