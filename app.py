@@ -123,8 +123,8 @@ NON_DATE_COL_KEYWORDS = (
 FIXED_COLUMN_TYPES = {
     "cat_cod": "CHAR(6)",
     "catcod": "CHAR(6)",
-    "prdcd": "INT(8)",
-    "plu": "INT(8)",
+    "prdcd": "CHAR(8)",
+    "plu": "CHAR(8)",
     "kodetoko": "CHAR(4)",
     "shop": "CHAR(4)",
     "toko": "CHAR(4)",
@@ -157,6 +157,21 @@ FIXED_COLUMN_TYPES = {
     "sub_bkp": "CHAR(1)",
     "staut": "CHAR(1)",
 }
+
+
+def _is_ddmmyyyy_text_date_column(table_name, column_name):
+    table = (table_name or "").strip().lower()
+    column = (column_name or "").strip().lower()
+    is_dt_table = table == "dt_thnblntgl" or bool(re.fullmatch(r"dt_\d{6}", table))
+    is_sb_table = table == "sb_thnbln" or bool(re.fullmatch(r"sb_\d{4}", table))
+    return (is_dt_table and column == "tanggal") or (is_sb_table and column == "sotgl")
+
+
+def _fixed_column_type_for_table(table_name, column_name):
+    if _is_ddmmyyyy_text_date_column(table_name, column_name):
+        return "VARCHAR(10)"
+    return FIXED_COLUMN_TYPES.get((column_name or "").lower())
+
 
 PRIMARY_JOIN_KEY_NAMES = {
     "plu", "prdcd", "kode_barang", "kd_barang", "kode_produk", "kd_produk",
@@ -592,14 +607,14 @@ def _varchar_bucket(max_len):
     return "TEXT"
 
 
-def infer_column_sql_types(cols, rows):
+def infer_column_sql_types(cols, rows, table_name=None):
     """Menentukan tipe kolom presisi (single-pass tanpa exception loop) & bedakan DATE vs DATETIME."""
     inferred = {}
     num_cols = len(cols)
 
     for c_idx in range(num_cols):
         col_name = cols[c_idx]
-        fixed_t = FIXED_COLUMN_TYPES.get(col_name.lower())
+        fixed_t = _fixed_column_type_for_table(table_name, col_name)
 
         # Kolom baku non-DATE langsung pakai tipe tetap tanpa memindai baris
         if fixed_t and fixed_t != "DATE":
@@ -969,12 +984,12 @@ def build_fast_row_normalizer(insert_cols, col_types):
     return _convert_all
 
 
-def infer_locked_column_defs(cols, rows):
+def infer_locked_column_defs(cols, rows, table_name=None):
     """Menentukan tipe kolom dengan margin aman saat pertama kali mengunci skema."""
-    raw_inferred = infer_column_sql_types(cols, rows)
+    raw_inferred = infer_column_sql_types(cols, rows, table_name)
     locked_defs = []
     for c in cols:
-        fixed_t = FIXED_COLUMN_TYPES.get(c.lower())
+        fixed_t = _fixed_column_type_for_table(table_name, c)
         sql_t, _ = raw_inferred.get(c, ("VARCHAR(50)", True))
         if fixed_t == "DATE" and sql_t == "DATETIME":
             locked_defs.append([c, "DATETIME"])
@@ -3176,6 +3191,7 @@ class StoreUploaderApp(tk.Tk):
                     if not cur.fetchone():
                         continue
 
+                    self._ensure_special_date_text_columns(cur, tbl_name)
                     cur.execute(f"SHOW COLUMNS FROM `{tbl_name}`")
                     col_rows = cur.fetchall()
                     active_col_types = {r["Field"]: r["Type"].upper() for r in col_rows}
@@ -3184,7 +3200,7 @@ class StoreUploaderApp(tk.Tk):
                     # Seragamkan tipe kolom relasi (CHAR(4), INT(8), DATE) jika masih VARCHAR lebar
                     modify_clauses = []
                     for cname, ctype in list(active_col_types.items()):
-                        fixed_t = FIXED_COLUMN_TYPES.get(cname.lower())
+                        fixed_t = _fixed_column_type_for_table(tbl_name, cname)
                         if fixed_t and ctype.startswith("VARCHAR") and fixed_t.startswith(("CHAR", "INT", "DATE")):
                             modify_clauses.append(f"MODIFY COLUMN `{cname}` {fixed_t} NULL")
                             active_col_types[cname] = fixed_t
@@ -4331,6 +4347,38 @@ class StoreUploaderApp(tk.Tk):
             if "1061" not in str(idx_err):
                 self.log_console(f"[INFO] Skip index `{safe_tbl}`: {idx_err}")
 
+    def _ensure_special_date_text_columns(self, cur, table_name):
+        cur.execute(f"SHOW COLUMNS FROM `{table_name}`")
+        for row in cur.fetchall():
+            column_name = row["Field"]
+            if not _is_ddmmyyyy_text_date_column(table_name, column_name):
+                continue
+            if row["Type"].upper() == "VARCHAR(10)":
+                continue
+
+            if row["Type"].upper().startswith(("DATE", "DATETIME", "TIMESTAMP")):
+                cur.execute(
+                    f"ALTER TABLE `{table_name}` MODIFY COLUMN `{column_name}` VARCHAR(20) NULL"
+                )
+            cur.execute(
+                f"UPDATE `{table_name}` "
+                f"SET `{column_name}` = DATE_FORMAT(STR_TO_DATE(LEFT(`{column_name}`, 10), '%Y-%m-%d'), '%d-%m-%Y') "
+                f"WHERE `{column_name}` REGEXP '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}' "
+                f"AND STR_TO_DATE(LEFT(`{column_name}`, 10), '%Y-%m-%d') IS NOT NULL"
+            )
+            cur.execute(
+                f"SELECT COUNT(*) AS too_long FROM `{table_name}` "
+                f"WHERE `{column_name}` IS NOT NULL AND CHAR_LENGTH(`{column_name}`) > 10"
+            )
+            if cur.fetchone()["too_long"]:
+                raise ValueError(
+                    f"Kolom `{table_name}`.`{column_name}` berisi nilai lebih dari 10 karakter; "
+                    "tidak diubah agar data tidak terpotong."
+                )
+            cur.execute(
+                f"ALTER TABLE `{table_name}` MODIFY COLUMN `{column_name}` VARCHAR(10) NULL"
+            )
+
     def _sync_target_table_schema(self, target_conn, table_name, cols, inferred_info, store_col_name, recreate_table=False):
         safe_table = sanitize_identifier(table_name)
         with target_conn.cursor() as cur:
@@ -4344,7 +4392,7 @@ class StoreUploaderApp(tk.Tk):
             if not exists:
                 col_defs = []
                 for c in cols:
-                    fixed_t = FIXED_COLUMN_TYPES.get(c.lower())
+                    fixed_t = _fixed_column_type_for_table(safe_table, c)
                     inf_t, _ = inferred_info.get(c, ("VARCHAR(30)", True))  # <-- WAJIB ADA
                     if fixed_t == "DATE" and inf_t == "DATETIME":
                         sql_type = "DATETIME"
@@ -4376,7 +4424,7 @@ class StoreUploaderApp(tk.Tk):
                     nw_type, is_empty = inferred_info.get(c, ("VARCHAR(30)", True))
                     cl = c.lower()
                     if cl not in existing_map:
-                        fixed_t = FIXED_COLUMN_TYPES.get(cl)
+                        fixed_t = _fixed_column_type_for_table(safe_table, c)
                         if fixed_t == "DATE" and nw_type == "DATETIME":  # <-- PAKAI nw_type, BUKAN inf_t
                             nw_type = "DATETIME"
                         elif fixed_t:
@@ -4403,6 +4451,7 @@ class StoreUploaderApp(tk.Tk):
                     cur.execute(f"ALTER TABLE `{safe_table}` {', '.join(alter_clauses)}")
                     self.log_console(f"[ALTER TABLE] `{safe_table}`: {', '.join(alter_logs)}")
 
+            self._ensure_special_date_text_columns(cur, safe_table)
             cur.execute(f"SHOW COLUMNS FROM `{safe_table}`")
             active_col_types = {r["Field"]: r["Type"].upper() for r in cur.fetchall()}
             all_existing_cols = list(active_col_types.keys())
@@ -4412,7 +4461,10 @@ class StoreUploaderApp(tk.Tk):
             date_col_name = None
             preferred_date_names = tuple(c.lower() for c in DATE_COL_CANDIDATES) + ("tgl_trx", "tgl_data", "tgl_so")
             for cand in preferred_date_names:
-                if cand in actual_map and active_col_types[actual_map[cand]].startswith(("DATE", "DATETIME", "TIMESTAMP")):
+                if cand in actual_map and (
+                    active_col_types[actual_map[cand]].startswith(("DATE", "DATETIME", "TIMESTAMP"))
+                    or _is_ddmmyyyy_text_date_column(safe_table, actual_map[cand])
+                ):
                     date_col_name = actual_map[cand]
                     break
             if not date_col_name:
@@ -4466,7 +4518,16 @@ class StoreUploaderApp(tk.Tk):
 
     def _ensure_join_indexes(self, cur, safe_table, all_cols, active_col_types, store_col_name, date_col_name, minimal=True):
         cur.execute(f"SHOW INDEX FROM `{safe_table}`")
-        existing_indexes = {r["Key_name"].lower() for r in cur.fetchall()}
+        index_rows = cur.fetchall()
+        existing_indexes = {r["Key_name"].lower() for r in index_rows}
+        existing_index_columns = {}
+        for row in index_rows:
+            index_name = row.get("Key_name")
+            column_name = row.get("Column_name")
+            if index_name and column_name:
+                existing_index_columns.setdefault(index_name.lower(), {})[
+                    int(row["Seq_in_index"])
+                ] = column_name.lower()
 
         def _col_index_expr(col_name, max_prefix=60):
             ctype = active_col_types.get(col_name, "VARCHAR(30)").upper()
@@ -4493,6 +4554,59 @@ class StoreUploaderApp(tk.Tk):
 
         created_list = []
         has_composite_store_idx = False
+        is_daily_tbl = bool(re.search(r"(?<!\d)\d{6}$", safe_table))
+        is_monthly_tbl = not is_daily_tbl and bool(re.search(r"(?<!\d)\d{4}$", safe_table))
+
+        if is_daily_tbl or is_monthly_tbl:
+            columns_by_lower = {col.lower(): col for col in all_cols}
+            actual_store_col = columns_by_lower.get((store_col_name or "").lower())
+            if not actual_store_col:
+                actual_store_col = next(
+                    (columns_by_lower[candidate.lower()] for candidate in STORE_COL_CANDIDATES
+                     if candidate.lower() in columns_by_lower),
+                    None,
+                )
+
+            if actual_store_col:
+                product_col = columns_by_lower.get("prdcd") or columns_by_lower.get("plu")
+                category_col = columns_by_lower.get("cat_cod") or columns_by_lower.get("catcod")
+                desired_cols = [actual_store_col]
+                if product_col:
+                    desired_cols.append(product_col)
+                    if category_col:
+                        desired_cols.append(category_col)
+                    if is_monthly_tbl and date_col_name:
+                        actual_date_col = columns_by_lower.get(date_col_name.lower())
+                        if actual_date_col:
+                            desired_cols.append(actual_date_col)
+
+                desired_lower = [col.lower() for col in desired_cols]
+                has_desired_index = any(
+                    [
+                        column_name
+                        for _, column_name in sorted(index_columns.items())
+                    ][:len(desired_lower)] == desired_lower
+                    for index_columns in existing_index_columns.values()
+                )
+                if not has_desired_index:
+                    base_index_name = sanitize_identifier(
+                        "idx_" + "_".join(col.lower() for col in desired_cols)
+                    )
+                    index_name = base_index_name
+                    suffix = 2
+                    while index_name.lower() in existing_indexes:
+                        index_name = f"{base_index_name}_{suffix}"
+                        suffix += 1
+                    cols_expr = ", ".join(
+                        _col_index_expr(col, 40 if col.upper() not in STORE_COL_SET_UPPER else 10)
+                        for col in desired_cols
+                    )
+                    if _create_idx_if_missing(index_name, cols_expr):
+                        created_list.append(index_name)
+
+            if created_list:
+                self.log_console(f"[INDEX] `{safe_table}`: + {', '.join(created_list)}")
+            return
 
         # 1. Index komposit (Toko, Tanggal) untuk DELETE presisi & filter cepat
         if store_col_name and date_col_name:
@@ -4655,6 +4769,15 @@ class StoreUploaderApp(tk.Tk):
 
         pat_lower = (table_pattern or "").strip().lower()
         tbl_lower = (resolved_table_name or "").strip().lower()
+        special_date_col = next(
+            (
+                col_name
+                for col_name in ("tanggal", "sotgl")
+                if _is_ddmmyyyy_text_date_column(pat_lower, col_name)
+                or _is_ddmmyyyy_text_date_column(tbl_lower, col_name)
+            ),
+            None,
+        )
 
         # Khusus tabel wt_*: ubah docno -> bukti_no dan div -> divisi
         if pat_lower.startswith("wt_") or tbl_lower.startswith("wt_"):
@@ -4712,7 +4835,7 @@ class StoreUploaderApp(tk.Tk):
 
         if not date_col_indices:
             if tgl_str and add_date_if_missing:
-                cols.append("TANGGAL")
+                cols.append(special_date_col or "TANGGAL")
                 for r in rows:
                     r.append(tgl_str)
         elif tgl_str and rows:
@@ -4733,6 +4856,24 @@ class StoreUploaderApp(tk.Tk):
                 for r in rows:
                     if primary_d_idx < len(r) and not _is_valid_date_cell(r[primary_d_idx]):
                         r[primary_d_idx] = tgl_str
+
+        if special_date_col:
+            for idx, col_name in enumerate(cols):
+                if col_name.strip().lower() != special_date_col:
+                    continue
+                for row in rows:
+                    if idx >= len(row):
+                        continue
+                    raw = str(row[idx] or "").strip()
+                    if _is_empty_or_zero_date(raw):
+                        row[idx] = ""
+                        continue
+                    parsed = _parse_date_fast(raw)
+                    if parsed is None:
+                        parsed_dt = _parse_datetime_fast(raw)
+                        parsed = parsed_dt[:10] if parsed_dt else None
+                    if parsed:
+                        row[idx] = datetime.strptime(parsed, "%Y-%m-%d").strftime("%d-%m-%Y")
 
         return cols, rows, found_store_col
 
@@ -5356,6 +5497,13 @@ class StoreUploaderApp(tk.Tk):
                         locked_defs = None
 
                     if locked_defs:
+                        locked_defs_changed = False
+                        for definition in locked_defs:
+                            if _is_ddmmyyyy_text_date_column(safe_tbl, definition[0]) and definition[1].upper() != "VARCHAR(10)":
+                                definition[1] = "VARCHAR(10)"
+                                locked_defs_changed = True
+                        if locked_defs_changed:
+                            _save_rule_lock_to_db(rule_obj["id"], locked_defs)
                         locked_map_lower = {c.lower(): (c, t) for c, t in locked_defs}
                         new_cols = [fc for fc in entry["final_cols"] if fc.lower() not in locked_map_lower]
 
@@ -5371,7 +5519,7 @@ class StoreUploaderApp(tk.Tk):
                         if new_cols:
                             new_col_indices = [i for i, fc in enumerate(entry["final_cols"]) if fc in new_cols]
                             sub_rows = [[r[i] for i in new_col_indices] for r in entry["final_rows"]]
-                            new_defs = infer_locked_column_defs(new_cols, sub_rows)
+                            new_defs = infer_locked_column_defs(new_cols, sub_rows, safe_tbl)
                             with target_conn.cursor() as cur:
                                 cur.execute(f"SHOW COLUMNS FROM `{safe_tbl}`")
                                 db_existing = {r["Field"].lower() for r in cur.fetchall()}
@@ -5385,13 +5533,19 @@ class StoreUploaderApp(tk.Tk):
                             locked_defs.extend(new_defs)
                             _save_rule_lock_to_db(rule_obj["id"], locked_defs)
 
+                        with target_conn.cursor() as cur:
+                            self._ensure_special_date_text_columns(cur, safe_tbl)
+
                         active_types = {c: t for c, t in locked_defs}
                         all_locked_cols = [c for c, _ in locked_defs]
                         actual_store = locked_map_lower.get(entry["store_col_name"].lower(), (entry["store_col_name"], ""))[0]
                         date_col = None
                         for cand in DATE_COL_CANDIDATES:
                             for c, t in locked_defs:
-                                if c.upper() == cand and t.upper().startswith(("DATE", "DATETIME", "TIMESTAMP")):
+                                if c.upper() == cand and (
+                                    t.upper().startswith(("DATE", "DATETIME", "TIMESTAMP"))
+                                    or _is_ddmmyyyy_text_date_column(safe_tbl, c)
+                                ):
                                     date_col = c
                                     break
                             if date_col:
@@ -5414,7 +5568,9 @@ class StoreUploaderApp(tk.Tk):
                 # =============================================================
                 # LEARNING PATH: UPLOAD PERTAMA / FILE BARU (BELUM DIKUNCI)
                 # =============================================================
-                inferred_info = infer_column_sql_types(entry["final_cols"], entry["final_rows"])
+                inferred_info = infer_column_sql_types(
+                    entry["final_cols"], entry["final_rows"], entry["table_target"]
+                )
                 if not should_recreate and tbl_key in table_schema_cache:
                     s_tbl, cached_types, cached_date_col = table_schema_cache[tbl_key]
                     cached_lower = {k.lower(): k for k in cached_types.keys()}
