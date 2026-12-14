@@ -92,16 +92,10 @@ def _pymysql_connect_compat(**kwargs):
         raise
 
 def _get_ddl_charset_clauses(conn):
-    """Mengembalikan klausa CHARACTER SET untuk CREATE DATABASE & CREATE TABLE sesuai kemampuan server."""
-    cs = (conn.character_set_name() or "").lower() if conn else ""
-    if cs == "utf8mb4":
-        return (
-            "CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci",
-            "DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci ROW_FORMAT=DYNAMIC",
-        )
+    """Mengembalikan klausa Latin-1 untuk database dan tabel baru agar kompatibel dengan program lama."""
     return (
-        "CHARACTER SET utf8 COLLATE utf8_general_ci",
-        "DEFAULT CHARSET=utf8 COLLATE=utf8_general_ci",
+        "CHARACTER SET latin1 COLLATE latin1_swedish_ci",
+        "DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci",
     )
 
 PREFIX_TOKO_MAP = {
