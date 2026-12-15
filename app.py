@@ -173,6 +173,28 @@ def _fixed_column_type_for_table(table_name, column_name):
     return FIXED_COLUMN_TYPES.get((column_name or "").lower())
 
 
+def _build_column_definition(column_name, sql_type):
+    normalized_type = sql_type.strip().upper()
+    if normalized_type.startswith(("CHAR", "VARCHAR")):
+        constraints = "NOT NULL DEFAULT ''"
+    elif normalized_type.startswith((
+        "TINYINT", "SMALLINT", "MEDIUMINT", "INT", "INTEGER", "BIGINT",
+        "DECIMAL", "NUMERIC", "DOUBLE", "FLOAT",
+    )):
+        constraints = "NOT NULL DEFAULT 0"
+    else:
+        constraints = "NULL DEFAULT NULL"
+    return f"`{column_name}` {sql_type} {constraints}"
+
+
+def _non_null_column_defaults(column_rows):
+    return {
+        row["Field"]: row["Default"]
+        for row in column_rows
+        if str(row.get("Null") or "").upper() == "NO" and row.get("Default") is not None
+    }
+
+
 PRIMARY_JOIN_KEY_NAMES = {
     "plu", "prdcd", "kode_barang", "kd_barang", "kode_produk", "kd_produk",
     "barcode", "ean", "sku", "artikel", "item_code",
@@ -820,7 +842,7 @@ def resolve_wider_sql_type(existing_type, new_type, is_new_empty=False):
     return None
 
 
-def normalize_rows_accurate(rows, insert_cols, col_types):
+def normalize_rows_accurate(rows, insert_cols, col_types, column_defaults=None):
     """
     Konversi baris cepat sekaligus mendeteksi potensi pemotongan string / ketidakcocokan tipe
     agar data tetap 100% akurat (tidak diam-diam terpotong atau berubah NULL).
@@ -882,7 +904,7 @@ def normalize_rows_accurate(rows, insert_cols, col_types):
         for idx, (col, kind, param) in enumerate(converters):
             raw = row[idx].strip() if idx < row_len else ""
             if raw == "" or raw.upper() == "NULL":
-                out.append(None)
+                out.append(column_defaults[col] if column_defaults and col in column_defaults else None)
                 continue
 
             if kind == "str":
@@ -4415,7 +4437,7 @@ class StoreUploaderApp(tk.Tk):
                             sql_type = "INT"
                         elif sql_type == "BIGINT UNSIGNED":
                             sql_type = "BIGINT"
-                    col_defs.append(f"`{c}` {sql_type} NULL")
+                    col_defs.append(_build_column_definition(c, sql_type))
                 _, tbl_cs_clause = _get_ddl_charset_clauses(target_conn)
                 ddl = (
                     f"CREATE TABLE `{safe_table}` ({', '.join(col_defs)}) "
@@ -4445,7 +4467,7 @@ class StoreUploaderApp(tk.Tk):
                                 nw_type = "INT"
                             elif nw_type == "BIGINT UNSIGNED":
                                 nw_type = "BIGINT"
-                        alter_clauses.append(f"ADD COLUMN `{c}` {nw_type} NULL")
+                        alter_clauses.append(f"ADD COLUMN {_build_column_definition(c, nw_type)}")
                         alter_logs.append(f"+ `{c}` {nw_type}")
                         existing_map[cl] = (c, nw_type.upper())
                     else:
@@ -4462,7 +4484,9 @@ class StoreUploaderApp(tk.Tk):
 
             self._ensure_special_date_text_columns(cur, safe_table)
             cur.execute(f"SHOW COLUMNS FROM `{safe_table}`")
-            active_col_types = {r["Field"]: r["Type"].upper() for r in cur.fetchall()}
+            column_rows = cur.fetchall()
+            active_col_types = {r["Field"]: r["Type"].upper() for r in column_rows}
+            insert_defaults = _non_null_column_defaults(column_rows)
             all_existing_cols = list(active_col_types.keys())
             actual_map = {k.lower(): k for k in active_col_types.keys()}
 
@@ -4483,7 +4507,7 @@ class StoreUploaderApp(tk.Tk):
                         break
 
             self._ensure_join_indexes(cur, safe_table, all_existing_cols, active_col_types, actual_store_col, date_col_name)
-            return safe_table, active_col_types, date_col_name
+            return safe_table, active_col_types, date_col_name, insert_defaults
 
 
     def _record_failed_log(self, ctrl_conn, src_label, zip_name, inner_name, meta, table_name, arc_size, file_size, inner_crc, file_mtime, err_msg):
@@ -4967,7 +4991,7 @@ class StoreUploaderApp(tk.Tk):
             mode_idx = self.cmb_mode.current()  # 0=Normal, 1=Smart Update, 2=Force
             recreate_on_force = (not is_auto and mode_idx == 2 and self.var_recreate_on_force.get())
             recreated_tables_done = set()
-            table_schema_cache = {}  # {tbl_key: (safe_table, active_col_types, date_col_name)}
+            table_schema_cache = {}  # {tbl_key: (safe_table, active_col_types, date_col_name, insert_defaults)}
 
             filter_toko = self._get_selected_store_code()
             tgl_dari_str = self.ent_tgl_dari.get().strip()
@@ -5536,7 +5560,7 @@ class StoreUploaderApp(tk.Tk):
 
                         if tbl_key not in verified_tables_in_run:
                             with target_conn.cursor() as cur:
-                                col_ddl = [f"`{c}` {t} NULL" for c, t in locked_defs]
+                                col_ddl = [_build_column_definition(c, t) for c, t in locked_defs]
                                 _, tbl_cs_clause = _get_ddl_charset_clauses(target_conn)
                                 cur.execute(
                                     f"CREATE TABLE IF NOT EXISTS `{safe_tbl}` ({', '.join(col_ddl)}) "
@@ -5553,7 +5577,9 @@ class StoreUploaderApp(tk.Tk):
                                 add_clauses = []
                                 for nc_name, nc_type in new_defs:
                                     if nc_name.lower() not in db_existing:
-                                        add_clauses.append(f"ADD COLUMN `{nc_name}` {nc_type} NULL")
+                                        add_clauses.append(
+                                            f"ADD COLUMN {_build_column_definition(nc_name, nc_type)}"
+                                        )
                                 if add_clauses:
                                     cur.execute(f"ALTER TABLE `{safe_tbl}` {', '.join(add_clauses)}")
                                     self.log_console(f"[UPDATE VERSI] `{safe_tbl}` + kolom baru: {', '.join(new_cols)}")
@@ -5562,6 +5588,8 @@ class StoreUploaderApp(tk.Tk):
 
                         with target_conn.cursor() as cur:
                             self._ensure_special_date_text_columns(cur, safe_tbl)
+                            cur.execute(f"SHOW COLUMNS FROM `{safe_tbl}`")
+                            insert_defaults = _non_null_column_defaults(cur.fetchall())
 
                         active_types = {c: t for c, t in locked_defs}
                         all_locked_cols = [c for c, _ in locked_defs]
@@ -5588,7 +5616,7 @@ class StoreUploaderApp(tk.Tk):
                                 self._ensure_join_indexes(cur, safe_tbl, all_locked_cols, active_types, actual_store, date_col, minimal=True)
                             verified_tables_in_run.add(tbl_key)
 
-                        res = (safe_tbl, active_types, date_col)
+                        res = (safe_tbl, active_types, date_col, insert_defaults)
                         table_schema_cache[tbl_key] = res
                         return res
 
@@ -5599,7 +5627,7 @@ class StoreUploaderApp(tk.Tk):
                     entry["final_cols"], entry["final_rows"], entry["table_target"]
                 )
                 if not should_recreate and tbl_key in table_schema_cache:
-                    s_tbl, cached_types, cached_date_col = table_schema_cache[tbl_key]
+                    s_tbl, cached_types, cached_date_col, cached_defaults = table_schema_cache[tbl_key]
                     cached_lower = {k.lower(): k for k in cached_types.keys()}
                     needs_alter = False
                     for fc in entry["final_cols"]:
@@ -5611,7 +5639,7 @@ class StoreUploaderApp(tk.Tk):
                             needs_alter = True
                             break
                     if not needs_alter:
-                        return s_tbl, cached_types, cached_date_col
+                        return s_tbl, cached_types, cached_date_col, cached_defaults
 
                 res = self._sync_target_table_schema(
                     target_conn,
@@ -5663,7 +5691,10 @@ class StoreUploaderApp(tk.Tk):
                 if date_col and date_col in widen_needs and active_types.get(date_col, "").startswith("VARCHAR"):
                     date_col = None
 
-                table_schema_cache[tbl_key] = (safe_tbl, active_types, date_col)
+                with target_conn.cursor() as cur:
+                    cur.execute(f"SHOW COLUMNS FROM `{safe_tbl}`")
+                    insert_defaults = _non_null_column_defaults(cur.fetchall())
+                table_schema_cache[tbl_key] = (safe_tbl, active_types, date_col, insert_defaults)
 
                 if rule_obj:
                     r_id = rule_obj["id"]
@@ -5728,19 +5759,22 @@ class StoreUploaderApp(tk.Tk):
                             temp_prepared = []
                             for ent in all_entries:
                                 if ent.get("norm_rows") is None:
-                                    safe_tbl, active_types, date_col = _ensure_cached_schema(ent)
+                                    safe_tbl, active_types, date_col, insert_defaults = _ensure_cached_schema(ent)
                                     actual_map = {k.lower(): k for k in active_types.keys()}
                                     insert_cols = [actual_map.get(c.lower(), c) for c in ent["final_cols"]]
                                     norm_rows, widen_needs, bad_stats = normalize_rows_accurate(
-                                        ent["final_rows"], insert_cols, active_types
+                                        ent["final_rows"], insert_cols, active_types,
+                                        column_defaults=insert_defaults
                                     )
                                     if widen_needs:
                                         rule_obj = rules_by_id.get(ent.get("rule_id"))
                                         date_col = _apply_auto_widen_columns(
                                             safe_tbl, active_types, date_col, widen_needs, rule_obj
                                         )
+                                        insert_defaults = table_schema_cache[safe_tbl.lower()][3]
                                         norm_rows, _, bad_stats = normalize_rows_accurate(
-                                            ent["final_rows"], insert_cols, active_types
+                                            ent["final_rows"], insert_cols, active_types,
+                                            column_defaults=insert_defaults
                                         )
                                     if bad_stats:
                                         warn_parts = [
