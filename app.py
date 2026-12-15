@@ -121,17 +121,17 @@ NON_DATE_COL_KEYWORDS = (
 )
 
 FIXED_COLUMN_TYPES = {
-    "cat_cod": "CHAR(6)",
-    "catcod": "CHAR(6)",
-    "prdcd": "CHAR(8)",
-    "plu": "CHAR(8)",
-    "kodetoko": "CHAR(4)",
-    "shop": "CHAR(4)",
-    "toko": "CHAR(4)",
-    "kode_toko": "CHAR(4)",
-    "kdtk": "CHAR(4)",
-    "kd_toko": "CHAR(4)",
-    "gudang": "CHAR(4)",
+    "cat_cod": "VARCHAR(6)",
+    "catcod": "VARCHAR(6)",
+    "prdcd": "VARCHAR(8)",
+    "plu": "VARCHAR(8)",
+    "kodetoko": "VARCHAR(4)",
+    "shop": "VARCHAR(4)",
+    "toko": "VARCHAR(4)",
+    "kode_toko": "VARCHAR(4)",
+    "kdtk": "VARCHAR(4)",
+    "kd_toko": "VARCHAR(4)",
+    "gudang": "VARCHAR(4)",
     "tanggal": "VARCHAR(10)",
     "pos_date": "VARCHAR(10)",
     "tgl": "VARCHAR(10)",
@@ -140,22 +140,22 @@ FIXED_COLUMN_TYPES = {
     "tgl1": "VARCHAR(10)",
     "tgl2": "VARCHAR(10)",
     "tanggal1": "VARCHAR(10)",
-    "recid": "CHAR(2)",
-    "rtype": "CHAR(1)",
-    "station": "CHAR(2)",
-    "shift": "CHAR(2)",
+    "recid": "VARCHAR(2)",
+    "rtype": "VARCHAR(1)",
+    "station": "VARCHAR(2)",
+    "shift": "VARCHAR(2)",
     "docno": "VARCHAR(10)",
     "bukti_no": "VARCHAR(10)",
-    "div": "CHAR(2)",
-    "divisi": "CHAR(2)",
-    "kons": "CHAR(1)",
-    "nik": "INT(10) UNSIGNED",
-    "nik_o1": "INT(10) UNSIGNED",
-    "nik_o2": "INT(10) UNSIGNED",
-    "ptag": "CHAR(1)",
-    "bkp": "CHAR(1)",
-    "sub_bkp": "CHAR(1)",
-    "staut": "CHAR(1)",
+    "div": "VARCHAR(2)",
+    "divisi": "VARCHAR(2)",
+    "kons": "VARCHAR(1)",
+    "nik": "VARCHAR(10)",
+    "nik_o1": "VARCHAR(10)",
+    "nik_o2": "VARCHAR(10)",
+    "ptag": "VARCHAR(1)",
+    "bkp": "VARCHAR(1)",
+    "sub_bkp": "VARCHAR(1)",
+    "staut": "VARCHAR(1)",
 }
 
 
@@ -3046,7 +3046,16 @@ class StoreUploaderApp(tk.Tk):
                                         break
 
                             sel_toko = f"COUNT(DISTINCT `{store_col}`)" if store_col else "0"
-                            if date_col:
+                            if key_l.startswith("wt_"):
+                                # WT tables are date-scoped by their table name, not TGL1/TGL2.
+                                tcur.execute(
+                                    f"SELECT {sel_toko} AS jml_toko, COUNT(*) AS total_baris "
+                                    f"FROM `{tbl_name}`"
+                                )
+                                cnt_row = tcur.fetchone() or {}
+                                jml_toko_val = int(cnt_row.get("jml_toko") or 0)
+                                tot_baris_val = int(cnt_row.get("total_baris") or 0)
+                            elif date_col:
                                 if date_type == "DATE":
                                     tcur.execute(
                                         f"SELECT {sel_toko} AS jml_toko, COUNT(*) AS total_baris "
@@ -4874,6 +4883,24 @@ class StoreUploaderApp(tk.Tk):
                         parsed = parsed_dt[:10] if parsed_dt else None
                     if parsed:
                         row[idx] = datetime.strptime(parsed, "%Y-%m-%d").strftime("%d-%m-%Y")
+
+        if pat_lower.startswith("wt_") or tbl_lower.startswith("wt_"):
+            for idx, col_name in enumerate(cols):
+                if col_name.strip().lower() not in ("tgl1", "tgl2"):
+                    continue
+                for row in rows:
+                    if idx >= len(row):
+                        continue
+                    raw = str(row[idx] or "").strip()
+                    if _is_empty_or_zero_date(raw):
+                        row[idx] = ""
+                        continue
+                    parsed = _parse_date_fast(raw)
+                    if parsed is None:
+                        parsed_dt = _parse_datetime_fast(raw)
+                        parsed = parsed_dt[:10] if parsed_dt else None
+                    if parsed:
+                        row[idx] = parsed
 
         return cols, rows, found_store_col
 
