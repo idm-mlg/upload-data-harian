@@ -156,7 +156,10 @@ FIXED_COLUMN_TYPES = {
     "bkp": "VARCHAR(1)",
     "sub_bkp": "VARCHAR(1)",
     "staut": "VARCHAR(1)",
-}
+    "no_struk": "VARCHAR(10)",
+    "nottd": "VARCHAR(7)",
+    "nonrb": "VARCHAR(7)",
+    }
 
 
 def _is_ddmmyyyy_text_date_column(table_name, column_name):
@@ -4802,6 +4805,26 @@ class StoreUploaderApp(tk.Tk):
 
         pat_lower = (table_pattern or "").strip().lower()
         tbl_lower = (resolved_table_name or "").strip().lower()
+        table_names = (pat_lower, tbl_lower)
+        is_ttd_table = any(
+            name == "ttd_thnblntgl" or bool(re.fullmatch(r"ttd_\d{6}", name))
+            for name in table_names
+        )
+        is_harian_monthly_table = any(
+            name == "harian_thnbln" or bool(re.fullmatch(r"harian_\d{4}", name))
+            for name in table_names
+        )
+        iso_date_cols = set()
+        default_date_col = None
+        if is_ttd_table:
+            iso_date_cols.add("tanggal")
+            default_date_col = "TANGGAL"
+        if is_harian_monthly_table:
+            iso_date_cols.add("pos_date")
+            default_date_col = "POS_DATE"
+        if pat_lower.startswith("wt_") or tbl_lower.startswith("wt_"):
+            iso_date_cols.update(("tgl1", "tgl2"))
+
         special_date_col = next(
             (
                 col_name
@@ -4868,7 +4891,7 @@ class StoreUploaderApp(tk.Tk):
 
         if not date_col_indices:
             if tgl_str and add_date_if_missing:
-                cols.append(special_date_col or "TANGGAL")
+                cols.append(special_date_col or default_date_col or "TANGGAL")
                 for r in rows:
                     r.append(tgl_str)
         elif tgl_str and rows:
@@ -4908,9 +4931,9 @@ class StoreUploaderApp(tk.Tk):
                     if parsed:
                         row[idx] = datetime.strptime(parsed, "%Y-%m-%d").strftime("%d-%m-%Y")
 
-        if pat_lower.startswith("wt_") or tbl_lower.startswith("wt_"):
+        if iso_date_cols:
             for idx, col_name in enumerate(cols):
-                if col_name.strip().lower() not in ("tgl1", "tgl2"):
+                if col_name.strip().lower() not in iso_date_cols:
                     continue
                 for row in rows:
                     if idx >= len(row):
