@@ -5612,9 +5612,13 @@ class StoreUploaderApp(tk.Tk):
                         with target_conn.cursor() as cur:
                             self._ensure_special_date_text_columns(cur, safe_tbl)
                             cur.execute(f"SHOW COLUMNS FROM `{safe_tbl}`")
-                            insert_defaults = _non_null_column_defaults(cur.fetchall())
+                            column_rows = cur.fetchall()
+                            insert_defaults = _non_null_column_defaults(column_rows)
 
-                        active_types = {c: t for c, t in locked_defs}
+                        active_types = {
+                            row["Field"]: row["Type"].upper()
+                            for row in column_rows
+                        }
                         all_locked_cols = [c for c, _ in locked_defs]
                         actual_store = locked_map_lower.get(entry["store_col_name"].lower(), (entry["store_col_name"], ""))[0]
                         date_col = None
