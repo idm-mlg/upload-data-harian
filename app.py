@@ -2587,11 +2587,13 @@ class StoreUploaderApp(tk.Tk):
             return
         if changed_entry is self.ent_tgl_dari:
             return
-        self._source_snapshots.clear()
         self.refresh_store_dropdown_async()
         self.refresh_per_table_monitor_async()
-        if self.var_auto_watch.get() and not self.is_running:
-            self.start_upload(is_auto=True, use_pending_only=False)
+        if self.var_auto_watch.get():
+            self.log_console(
+                "[REALTIME] Filter tanggal berubah; gunakan Mulai Upload untuk "
+                "memproses ulang arsip yang sudah ada pada periode tersebut."
+            )
    
     def _ensure_tokothnbln_indexes(self, target_conn, tbl_toko, col_toko):
         """Cek index pada tabel tokothnbln; tambahkan index jika belum ada."""
@@ -3398,6 +3400,17 @@ class StoreUploaderApp(tk.Tk):
         if not h_change or h_change == INVALID_HANDLE:
             return
 
+        try:
+            baseline = scan_local_snapshot(folder_path)
+            self._source_snapshots[src_id] = baseline
+            self.log_console(
+                f"[REALTIME LOKAL] {src_name}: baseline dibuat untuk {len(baseline)} file yang sudah ada."
+            )
+        except Exception as e:
+            self.log_console(f"[WARN] Gagal membuat baseline watcher lokal {src_name}: {e}")
+            kernel32.FindCloseChangeNotification(h_change)
+            return
+
         debounce_deadline = 0.0
         try:
             while not self._local_watch_stop_evt.is_set() and self.var_auto_watch.get():
@@ -3478,10 +3491,11 @@ class StoreUploaderApp(tk.Tk):
                 text="Realtime: Aktif (Siaga)",
                 bg=FLUENT["success_tint"], fg=FLUENT["success_fg"], highlightbackground="#A7E3A5"
             )
-            self.log_console("[REALTIME] Pemantauan otomatis aktif (Lokal: OS Kernel Event | FTP: Smart Adaptive).")
+            self.log_console(
+                "[REALTIME] Pemantauan otomatis aktif. File yang sudah ada dijadikan baseline; "
+                "upload otomatis dimulai saat ada file baru/berubah. Gunakan Mulai Upload untuk sinkronisasi awal."
+            )
             self._start_realtime_watchers()
-            if not self.is_running:
-                self.start_upload(is_auto=True, use_pending_only=False)
         else:
             self._stop_realtime_watchers()
             self.lbl_auto_countdown.configure(
@@ -5232,16 +5246,20 @@ class StoreUploaderApp(tk.Tk):
 
             candidates.sort(key=lambda x: (x[3]["tgl_obj"], _archive_type_rank(x[2]), x[3]["kode_toko"], x[0]["id"]))
             total_zips = len(candidates)
+            total_daily_stores = len({
+                (item[3]["tgl_str"], item[3]["kode_toko"])
+                for item in candidates
+            })
 
             if total_zips > 0:
                 def _reset_auto_kpi():
                     if is_auto:
                         for k in self.stat_vars:
                             self.stat_vars[k].set("0")
-                    self.stat_vars["zip_total"].set(str(total_zips))
+                    self.stat_vars["zip_total"].set(str(total_daily_stores))
                     self.progress.configure(maximum=max(total_zips, 1), value=0)
                 self.after(0, _reset_auto_kpi)
-            elif not is_auto:
+            else:
                 self.after(0, lambda: (
                     self.stat_vars["zip_total"].set("0"),
                     self.progress.configure(maximum=1, value=0)
@@ -5283,6 +5301,7 @@ class StoreUploaderApp(tk.Tk):
                     bulk_logs_by_zip.setdefault(lr["nama_file_zip"], {})[lr["nama_file_dalam"]] = lr
 
             skip_counter = 0
+            smart_metadata_mismatch_count = 0
             to_process = []
 
             for scfg, src_label, zip_name, meta, src_arc_size, src_mtime in candidates:
@@ -5316,11 +5335,18 @@ class StoreUploaderApp(tk.Tk):
                     if same_arc_size and (same_mtime or not src_mtime):
                         skip_counter += len(logged_valid_files)
                         continue
+                    smart_metadata_mismatch_count += 1
 
                 to_process.append((scfg, src_label, zip_name, meta, src_arc_size, src_mtime))
 
             if skip_counter > 0:
                 self.after(0, lambda sc=skip_counter: self.stat_vars["file_skip"].set(str(sc)))
+            if smart_metadata_mismatch_count > 0:
+                self.log_console(
+                    f"[SMART UPDATE] {smart_metadata_mismatch_count} arsip memiliki "
+                    "ukuran/waktu FTP berbeda atau metadata log belum lengkap; arsip diunduh "
+                    "untuk memeriksa CRC isi sebelum memutuskan upload ulang."
+                )
 
             processed_done = total_zips - len(to_process)
             self.after(0, lambda v=processed_done: self.progress.configure(maximum=max(total_zips, 1), value=v))
@@ -6178,9 +6204,13 @@ class StoreUploaderApp(tk.Tk):
                                 crc_upd_buffer
                             )
                         ctrl_conn.commit()
-                    except Exception:
-                        pass
-                    crc_upd_buffer = []
+                    except Exception as crc_update_err:
+                        self.log_console(
+                            f"[WARN] Gagal menyimpan metadata Smart Update; arsip dapat "
+                            f"diperiksa ulang pada sinkronisasi berikutnya: {crc_update_err}"
+                        )
+                    else:
+                        crc_upd_buffer = []
 
                 if not zip_batch_buffer:
                     buffered_rows = 0
