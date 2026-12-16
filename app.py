@@ -132,14 +132,14 @@ FIXED_COLUMN_TYPES = {
     "kdtk": "VARCHAR(4)",
     "kd_toko": "VARCHAR(4)",
     "gudang": "VARCHAR(4)",
-    "tanggal": "VARCHAR(10)",
-    "pos_date": "VARCHAR(10)",
-    "tgl": "VARCHAR(10)",
-    "sotgl": "VARCHAR(10)",
-    "tglso": "VARCHAR(10)",
-    "tgl1": "VARCHAR(10)",
-    "tgl2": "VARCHAR(10)",
-    "tanggal1": "VARCHAR(10)",
+    "tanggal": "VARCHAR(20)",
+    "pos_date": "VARCHAR(20)",
+    "tgl": "VARCHAR(20)",
+    "sotgl": "VARCHAR(20)",
+    "tglso": "VARCHAR(20)",
+    "tgl1": "VARCHAR(20)",
+    "tgl2": "VARCHAR(20)",
+    "tanggal1": "VARCHAR(20)",
     "recid": "VARCHAR(2)",
     "rtype": "VARCHAR(1)",
     "station": "VARCHAR(2)",
@@ -172,7 +172,7 @@ def _is_ddmmyyyy_text_date_column(table_name, column_name):
 
 def _fixed_column_type_for_table(table_name, column_name):
     if _is_ddmmyyyy_text_date_column(table_name, column_name):
-        return "VARCHAR(10)"
+        return "VARCHAR(20)"
     return FIXED_COLUMN_TYPES.get((column_name or "").lower())
 
 
@@ -268,6 +268,40 @@ def is_date_column_name(col_name):
     return (
         cl.startswith(("tgl", "tanggal", "date", "dt_"))
         or cl.endswith(("tgl", "_tanggal", "tanggal", "_date", "date", "_dt"))
+    )
+
+
+def _is_monthly_partition_table(table_name):
+    table = (table_name or "").strip().lower()
+    return bool(re.search(r"(?<!\d)\d{4}$", table))
+
+
+def _is_text_sql_type(sql_type):
+    return (sql_type or "").upper().startswith(
+        ("CHAR", "VARCHAR", "TINYTEXT", "TEXT", "MEDIUMTEXT", "LONGTEXT")
+    )
+
+
+def _is_monthly_text_date_column(table_name, column_name, sql_type):
+    return (
+        _is_monthly_partition_table(table_name)
+        and is_date_column_name(column_name)
+        and _is_text_sql_type(sql_type)
+    )
+
+
+MYSQL_TEXT_DATE_FORMATS = (
+    (10, "%%Y-%%m-%%d"), (10, "%%d-%%m-%%Y"),
+    (10, "%%Y/%%m/%%d"), (10, "%%d/%%m/%%Y"),
+    (10, "%%Y.%%m.%%d"), (10, "%%d.%%m.%%Y"),
+    (11, "%%d-%%b-%%Y"), (11, "%%d/%%b/%%Y"), (11, "%%d %%b %%Y"),
+)
+
+
+def _text_date_match_predicate(column_name):
+    return " OR ".join(
+        f"STR_TO_DATE(LEFT(`{column_name}`, {date_length}), '{date_format}') = %s"
+        for date_length, date_format in MYSQL_TEXT_DATE_FORMATS
     )
 
 
@@ -587,6 +621,21 @@ def _parse_datetime_fast(val):
             return f"{y:04d}-{mo:02d}-{d:02d} {hh:02d}:{mm:02d}:{ss:02d}"
         return None
     return None
+
+
+def _replacement_date_key(value, sql_type):
+    if value is None:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    if _is_text_sql_type(sql_type):
+        parsed = _parse_date_fast(raw)
+        if parsed is None:
+            parsed_dt = _parse_datetime_fast(raw)
+            parsed = parsed_dt[:10] if parsed_dt else None
+        return parsed
+    return raw[:10]
 
 
 def _parse_time_fast(val):
@@ -4500,12 +4549,18 @@ class StoreUploaderApp(tk.Tk):
                 if cand in actual_map and (
                     active_col_types[actual_map[cand]].startswith(("DATE", "DATETIME", "TIMESTAMP"))
                     or _is_ddmmyyyy_text_date_column(safe_table, actual_map[cand])
+                    or _is_monthly_text_date_column(
+                        safe_table, actual_map[cand], active_col_types[actual_map[cand]]
+                    )
                 ):
                     date_col_name = actual_map[cand]
                     break
             if not date_col_name:
                 for col_name, col_type in active_col_types.items():
-                    if col_type.startswith(("DATE", "DATETIME", "TIMESTAMP")) and is_date_column_name(col_name):
+                    if (
+                        col_type.startswith(("DATE", "DATETIME", "TIMESTAMP"))
+                        and is_date_column_name(col_name)
+                    ) or _is_monthly_text_date_column(safe_table, col_name, col_type):
                         date_col_name = col_name
                         break
 
@@ -5624,9 +5679,11 @@ class StoreUploaderApp(tk.Tk):
                         date_col = None
                         for cand in DATE_COL_CANDIDATES:
                             for c, t in locked_defs:
+                                actual_type = active_types.get(c, t).upper()
                                 if c.upper() == cand and (
-                                    t.upper().startswith(("DATE", "DATETIME", "TIMESTAMP"))
+                                    actual_type.startswith(("DATE", "DATETIME", "TIMESTAMP"))
                                     or _is_ddmmyyyy_text_date_column(safe_tbl, c)
+                                    or _is_monthly_text_date_column(safe_tbl, c, actual_type)
                                 ):
                                     date_col = c
                                     break
@@ -5634,7 +5691,11 @@ class StoreUploaderApp(tk.Tk):
                                 break
                         if not date_col:
                             for c, t in locked_defs:
-                                if t.upper().startswith(("DATE", "DATETIME", "TIMESTAMP")) and is_date_column_name(c):
+                                actual_type = active_types.get(c, t).upper()
+                                if (
+                                    actual_type.startswith(("DATE", "DATETIME", "TIMESTAMP"))
+                                    and is_date_column_name(c)
+                                ) or _is_monthly_text_date_column(safe_tbl, c, actual_type):
                                     date_col = c
                                     break
 
@@ -5846,7 +5907,13 @@ class StoreUploaderApp(tk.Tk):
                             elif date_col and norm_rows:
                                 d_idx = next((i for i, c in enumerate(insert_cols) if c.lower() == date_col.lower()), None)
                                 if d_idx is not None:
-                                    found_dates = {str(nr[d_idx])[:10] for nr in norm_rows if nr[d_idx] is not None}
+                                    found_dates = set()
+                                    for nr in norm_rows:
+                                        date_key = _replacement_date_key(
+                                            nr[d_idx], ent["_date_col_type"]
+                                        )
+                                        if date_key:
+                                            found_dates.add(date_key)
                                     if found_dates:
                                         for dv in found_dates:
                                             grp["by_date_stores"].setdefault(dv, set()).add(kdtk)
@@ -5865,6 +5932,16 @@ class StoreUploaderApp(tk.Tk):
                                 dcol = grp["date_col"]
                                 dtype = grp["date_col_type"]
 
+                                if (
+                                    _is_monthly_partition_table(safe_tbl)
+                                    and not dcol
+                                    and grp["stores_no_date"]
+                                ):
+                                    raise ValueError(
+                                        f"Tabel bulanan `{safe_tbl}` tidak memiliki kolom tanggal yang dikenali; "
+                                        "upload dibatalkan agar data tanggal lain tidak terhapus."
+                                    )
+
                                 # 1. Hapus data lama secara presisi per (tanggal, daftar_toko) memakai index komposit
                                 if scol:
                                     if grp["stores_replace_all"]:
@@ -5882,6 +5959,14 @@ class StoreUploaderApp(tk.Tk):
                                             tcur.execute(
                                                 f"DELETE FROM `{safe_tbl}` WHERE `{scol}` IN ({st_ph}) AND `{dcol}` >= %s AND `{dcol}` < DATE_ADD(%s, INTERVAL 1 DAY)",
                                                 (*st_list, dv, dv)
+                                            )
+                                        elif _is_text_sql_type(dtype):
+                                            date_predicate = _text_date_match_predicate(dcol)
+                                            date_params = (dv,) * len(MYSQL_TEXT_DATE_FORMATS)
+                                            tcur.execute(
+                                                f"DELETE FROM `{safe_tbl}` WHERE `{scol}` IN ({st_ph}) "
+                                                f"AND ({date_predicate})",
+                                                (*st_list, *date_params)
                                             )
                                         else:
                                             tcur.execute(
