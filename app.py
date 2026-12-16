@@ -305,6 +305,15 @@ def _text_date_match_predicate(column_name):
     )
 
 
+def _text_date_range_predicate(column_name):
+    predicates = [f"LEFT(TRIM(`{column_name}`), 10) BETWEEN %s AND %s"]
+    predicates.extend(
+        f"STR_TO_DATE(LEFT(TRIM(`{column_name}`), {date_length}), '{date_format}') BETWEEN %s AND %s"
+        for date_length, date_format in MYSQL_TEXT_DATE_FORMATS
+    )
+    return " OR ".join(f"({predicate})" for predicate in predicates)
+
+
 def _is_empty_or_zero_date(val):
     s = (val or "").strip()
     return (
@@ -2961,6 +2970,103 @@ class StoreUploaderApp(tk.Tk):
 
         return targets, range_label
 
+    def _query_monitor_table_counts(
+        self, tcur, tbl_name, is_monthly, q_d1, q_d2, table_cols_cache, log_stats
+    ):
+        key_l = tbl_name.lower()
+        if key_l not in table_cols_cache:
+            tcur.execute(f"SHOW COLUMNS FROM `{tbl_name}`")
+            table_cols_cache[key_l] = tcur.fetchall()
+        col_rows = table_cols_cache[key_l]
+        col_map_upper = {cr["Field"].upper(): cr["Field"] for cr in col_rows}
+        type_map = {cr["Field"]: cr["Type"].upper() for cr in col_rows}
+
+        store_col = next(
+            (col_map_upper[cand] for cand in STORE_COL_CANDIDATES if cand in col_map_upper),
+            None,
+        )
+        date_col = None
+        date_type = ""
+        for cand_dt in DATE_COL_CANDIDATES:
+            actual_dt = col_map_upper.get(cand_dt)
+            if actual_dt:
+                dt_type = type_map[actual_dt]
+                if dt_type.startswith(("DATE", "DATETIME", "TIMESTAMP")):
+                    date_col = actual_dt
+                    date_type = dt_type
+                    break
+        if not date_col:
+            for cr in col_rows:
+                dt_type = cr["Type"].upper()
+                if dt_type.startswith(("DATE", "DATETIME", "TIMESTAMP")):
+                    date_col = cr["Field"]
+                    date_type = dt_type
+                    break
+        if not date_col:
+            for cr in col_rows:
+                dt_type = cr["Type"].upper()
+                if is_date_column_name(cr["Field"]) and _is_text_sql_type(dt_type):
+                    date_col = cr["Field"]
+                    date_type = dt_type
+                    break
+
+        sel_toko = f"COUNT(DISTINCT `{store_col}`)" if store_col else "0"
+        is_daily_ttd = (
+            key_l.startswith("ttd_")
+            and bool(re.search(r"(?<!\d)\d{6}$", key_l))
+        )
+        if key_l.startswith("wt_") or is_daily_ttd:
+            tcur.execute(
+                f"SELECT {sel_toko} AS jml_toko, COUNT(*) AS total_baris "
+                f"FROM `{tbl_name}`"
+            )
+        elif date_col:
+            if date_type == "DATE":
+                tcur.execute(
+                    f"SELECT {sel_toko} AS jml_toko, COUNT(*) AS total_baris "
+                    f"FROM `{tbl_name}` WHERE `{date_col}` BETWEEN %s AND %s",
+                    (q_d1, q_d2)
+                )
+            elif date_type.startswith(("DATETIME", "TIMESTAMP")):
+                tcur.execute(
+                    f"SELECT {sel_toko} AS jml_toko, COUNT(*) AS total_baris "
+                    f"FROM `{tbl_name}` WHERE `{date_col}` >= %s "
+                    f"AND `{date_col}` < DATE_ADD(%s, INTERVAL 1 DAY)",
+                    (q_d1, q_d2)
+                )
+            elif _is_text_sql_type(date_type):
+                date_predicate = _text_date_range_predicate(date_col)
+                period_params = (q_d1, q_d2) * (1 + len(MYSQL_TEXT_DATE_FORMATS))
+                tcur.execute(
+                    f"SELECT {sel_toko} AS jml_toko, COUNT(*) AS total_baris "
+                    f"FROM `{tbl_name}` WHERE ({date_predicate})",
+                    period_params
+                )
+            else:
+                tcur.execute(
+                    f"SELECT {sel_toko} AS jml_toko, COUNT(*) AS total_baris "
+                    f"FROM `{tbl_name}` WHERE `{date_col}` BETWEEN %s AND %s",
+                    (q_d1, q_d2)
+                )
+        elif is_monthly:
+            stats = log_stats.get(key_l, {})
+            return int(stats.get("jml_toko") or 0), int(stats.get("total_baris") or 0)
+        else:
+            tcur.execute(
+                f"SELECT {sel_toko} AS jml_toko, COUNT(*) AS total_baris "
+                f"FROM `{tbl_name}`"
+            )
+
+        count_row = tcur.fetchone() or {}
+        store_count = int(count_row.get("jml_toko") or 0)
+        row_count = int(count_row.get("total_baris") or 0)
+
+        if store_col and store_col.upper() == "TOKO":
+            stats = log_stats.get(key_l, {})
+            if int(stats.get("jml_toko") or 0) > 0 and row_count == int(stats.get("total_baris") or -1):
+                store_count = int(stats["jml_toko"])
+        return store_count, row_count
+
     def _worker_refresh_per_table_monitor(self, tgl_dari_str, tgl_sampai_str):
         try:
             try:
@@ -3079,97 +3185,17 @@ class StoreUploaderApp(tk.Tk):
                             key_l = tbl_name.lower()
                             if key_l not in table_db_sizes:
                                 continue
-
-                            if key_l not in table_cols_cache:
-                                tcur.execute(f"SHOW COLUMNS FROM `{tbl_name}`")
-                                table_cols_cache[key_l] = tcur.fetchall()
-                            col_rows = table_cols_cache[key_l]
-                            col_map_upper = {cr["Field"].upper(): cr["Field"] for cr in col_rows}
-
-                            store_col = None
-                            for cand_store in STORE_COL_CANDIDATES:
-                                if cand_store in col_map_upper:
-                                    store_col = col_map_upper[cand_store]
-                                    break
-
-                            date_col = None
-                            date_type = ""
-                            # 1. Prioritas kandidat utama bertipe DATE/DATETIME/TIMESTAMP
-                            for cand_dt in DATE_COL_CANDIDATES:
-                                if cand_dt in col_map_upper:
-                                    actual_dt = col_map_upper[cand_dt]
-                                    dt_t = next(cr["Type"].upper() for cr in col_rows if cr["Field"] == actual_dt)
-                                    if dt_t.startswith(("DATE", "DATETIME", "TIMESTAMP")):
-                                        date_col = actual_dt
-                                        date_type = dt_t
-                                        break
-                            # 2. Fallback kolom lain bertipe DATE/DATETIME/TIMESTAMP
-                            if not date_col:
-                                for cr in col_rows:
-                                    dt_t = cr["Type"].upper()
-                                    if dt_t.startswith(("DATE", "DATETIME", "TIMESTAMP")):
-                                        date_col = cr["Field"]
-                                        date_type = dt_t
-                                        break
-                            # 3. Fallback kolom VARCHAR/CHAR yang namanya berpola tanggal
-                            if not date_col:
-                                for cr in col_rows:
-                                    if is_date_column_name(cr["Field"]) and cr["Type"].upper().startswith(("VARCHAR", "CHAR")):
-                                        date_col = cr["Field"]
-                                        date_type = cr["Type"].upper()
-                                        break
-
-                            sel_toko = f"COUNT(DISTINCT `{store_col}`)" if store_col else "0"
-                            if key_l.startswith("wt_"):
-                                # WT tables are date-scoped by their table name, not TGL1/TGL2.
-                                tcur.execute(
-                                    f"SELECT {sel_toko} AS jml_toko, COUNT(*) AS total_baris "
-                                    f"FROM `{tbl_name}`"
+                            try:
+                                live_table_counts[(key_l, q_d1, q_d2)] = (
+                                    self._query_monitor_table_counts(
+                                        tcur, tbl_name, is_monthly, q_d1, q_d2,
+                                        table_cols_cache, log_stats
+                                    )
                                 )
-                                cnt_row = tcur.fetchone() or {}
-                                jml_toko_val = int(cnt_row.get("jml_toko") or 0)
-                                tot_baris_val = int(cnt_row.get("total_baris") or 0)
-                            elif date_col:
-                                if date_type == "DATE":
-                                    tcur.execute(
-                                        f"SELECT {sel_toko} AS jml_toko, COUNT(*) AS total_baris "
-                                        f"FROM `{tbl_name}` WHERE `{date_col}` BETWEEN %s AND %s",
-                                        (q_d1, q_d2)
-                                    )
-                                elif date_type.startswith(("DATETIME", "TIMESTAMP")):
-                                    tcur.execute(
-                                        f"SELECT {sel_toko} AS jml_toko, COUNT(*) AS total_baris "
-                                        f"FROM `{tbl_name}` WHERE `{date_col}` >= %s AND `{date_col}` < DATE_ADD(%s, INTERVAL 1 DAY)",
-                                        (q_d1, q_d2)
-                                    )
-                                else:
-                                    tcur.execute(
-                                        f"SELECT {sel_toko} AS jml_toko, COUNT(*) AS total_baris "
-                                        f"FROM `{tbl_name}` "
-                                        f"WHERE (STR_TO_DATE(`{date_col}`, '%%Y-%%m-%%d') BETWEEN %s AND %s "
-                                        f"OR STR_TO_DATE(`{date_col}`, '%%d-%%m-%%Y') BETWEEN %s AND %s)",
-                                        (q_d1, q_d2, q_d1, q_d2)
-                                    )
-                                cnt_row = tcur.fetchone() or {}
-                                jml_toko_val = int(cnt_row.get("jml_toko") or 0)
-                                tot_baris_val = int(cnt_row.get("total_baris") or 0)
-                            elif is_monthly:
-                                # Fallback untuk tabel thnbln lama yang belum memiliki kolom tanggal
-                                st_log = log_stats.get(key_l, {})
-                                jml_toko_val = int(st_log.get("jml_toko") or 0)
-                                tot_baris_val = int(st_log.get("total_baris") or 0)
-                            else:
-                                tcur.execute(f"SELECT {sel_toko} AS jml_toko, COUNT(*) AS total_baris FROM `{tbl_name}`")
-                                cnt_row = tcur.fetchone() or {}
-                                jml_toko_val = int(cnt_row.get("jml_toko") or 0)
-                                tot_baris_val = int(cnt_row.get("total_baris") or 0)
-
-                            if store_col and store_col.upper() == "TOKO":
-                                st_log = log_stats.get(key_l, {})
-                                if int(st_log.get("jml_toko") or 0) > 0 and tot_baris_val == int(st_log.get("total_baris") or -1):
-                                    jml_toko_val = int(st_log["jml_toko"])
-
-                            live_table_counts[(key_l, q_d1, q_d2)] = (jml_toko_val, tot_baris_val)
+                            except Exception as table_err:
+                                self.log_console(
+                                    f"[WARN] Gagal hitung monitor tabel `{tbl_name}`: {table_err}"
+                                )
 
                     self._safe_close(t_conn)
                 except Exception as mon_err:
